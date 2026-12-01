@@ -1,0 +1,300 @@
+name: Build Folia iOS IPA (self-contained)
+
+permissions:
+  contents: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_id:
+        description: 'Bundle Identifier'
+        default: 'com.yifan147.folia'
+        required: true
+      deployment_target:
+        description: 'iOS deployment target'
+        default: '16.0'
+        required: true
+      node_version:
+        description: 'nodejs-mobile release (Node runtime baked into the app)'
+        default: 'v18.20.4'
+        required: true
+      release_tag:
+        description: 'Release tag (empty = v1.0.<run_number>)'
+        default: ''
+        required: false
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'dist/**'
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 150
+    steps:
+      - name: Toolchain info
+        run: |
+          sw_vers || true
+          xcodebuild -version || true
+          xcodebuild -showsdks 2>/dev/null | grep -i iphone || true
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      # 源码就在本仓库 app/ 下，不再从上游 clone。
+      - name: Source info
+        run: |
+          set -euo pipefail
+          echo "repo commit: $(git rev-parse --short HEAD)"
+          du -sh app
+
+      - name: Install deps
+        run: |
+          set -euo pipefail
+          cd app
+          if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+
+      - name: Write API base (relative, same origin as the local gateway)
+        run: |
+          set -euo pipefail
+          cd app
+          cat > .env <<'EOF'
+          VITE_KUGOU_API_BASE=/api/kugou
+          EOF
+          cat .env
+
+      - name: Patch web bundle for embedded mode
+        run: |
+          set -euo pipefail
+          cd app
+          python3 ../scripts/patch-web.py
+
+      - name: Build web
+        run: |
+          set -euo pipefail
+          cd app
+          # 只打包酷狗一家：netease / qq 的 core 根本不进 bundle（webSourcePlugin 的
+          # virtual:folia-web-sources 只 import 选中的 web/<id>.ts）。JS 体积、首屏解析、
+          # 常驻内存都跟着降。
+          export FOLIA_BUNDLED_SOURCES=kugou
+          node -e "
+            import('./dev/sources/webSourcePlugin.mjs').then((m) => {
+              const ids = m.webSourceIds();
+              console.log('bundled web sources:', ids.join(','));
+              if (ids.length !== 1 || ids[0] !== 'kugou') {
+                console.error('expected exactly [kugou]');
+                process.exit(1);
+              }
+            });
+          "
+          npm run build
+          du -sh dist
+          echo "=== 自包含改动自检 ==="
+          grep -rq "__FOLIA_EMBEDDED__" dist/assets/*.js || { echo "::error::embedded flag missing from bundle"; exit 1; }
+          grep -rq "__audio" dist/assets/*.js || { echo "::error::audio proxy missing from bundle"; exit 1; }
+          echo "embedded hooks present"
+
+      - name: Strip remote importmap, service worker and PWA manifest
+        run: |
+          set -euo pipefail
+          cd app
+          python3 - <<'PY'
+          import re
+          p = 'dist/index.html'
+          s = open(p, encoding='utf-8').read()
+          s2 = re.sub(r'<script[^>]*type=["\']importmap["\'][^>]*>.*?</script>', '', s, flags=re.S | re.I)
+          # 内嵌包里页面本来就是从本机 8765 读的，Service Worker 只会把 17MB 的
+          # precache 再抄一份到磁盘，并在每次启动多走一次更新检查。直接去掉。
+          s2 = re.sub(r'<script[^>]*register-sw[^>]*>\s*</script>', '', s2, flags=re.I)
+          s2 = re.sub(r'<link[^>]*rel=["\']manifest["\'][^>]*>', '', s2, flags=re.I)
+          open(p, 'w', encoding='utf-8').write(s2)
+          print('importmap removed:', s != s2)
+          print('sw reference left:', 'registerSW' in s2 or 'serviceWorker' in s2)
+          PY
+          rm -f dist/sw.js dist/registerSW.js dist/workbox-*.js
+          ls dist | head -20
+
+      - name: Install embedded API packages
+        run: |
+          set -euo pipefail
+          cd ios/Runtime/node
+          npm install --omit=dev --omit=optional --no-audit --no-fund
+          rm -rf node_modules/.bin
+          du -sh node_modules
+          echo "=== 原生模块检查（iOS 无法加载 .node）==="
+          find node_modules -name "*.node" | head -20 || true
+
+      - name: Assemble runtime (server.js + web dist)
+        run: |
+          set -euo pipefail
+          cp server/server.js ios/Runtime/node/server.js
+          rm -rf ios/Runtime/node/www
+          mkdir -p ios/Runtime/node/www
+          rsync -a app/dist/ ios/Runtime/node/www/
+          ls ios/Runtime/node
+          du -sh ios/Runtime/node
+
+      - name: Fetch NodeMobile framework
+        run: |
+          set -euo pipefail
+          mkdir -p ios/Frameworks
+          curl -fL -o /tmp/nodejs-mobile.zip \
+            "https://github.com/nodejs-mobile/nodejs-mobile/releases/download/${{ github.event.inputs.node_version || 'v18.20.4' }}/nodejs-mobile-${{ github.event.inputs.node_version || 'v18.20.4' }}-ios.zip"
+          unzip -q -o /tmp/nodejs-mobile.zip -d ios/Frameworks
+          ls -la ios/Frameworks
+          file ios/Frameworks/NodeMobile.xcframework/ios-arm64/NodeMobile.framework/NodeMobile
+
+      - name: Generate Xcode project
+        run: |
+          set -euo pipefail
+          brew install xcodegen || true
+          cd ios
+          xcodegen generate
+          ls -la
+
+      - name: Build app
+        run: |
+          set -euo pipefail
+          cd ios
+          set -o pipefail
+          xcodebuild \
+            -project Folia.xcodeproj \
+            -scheme Folia \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            "IPHONEOS_DEPLOYMENT_TARGET=${{ github.event.inputs.deployment_target || '16.0' }}" \
+            "PRODUCT_BUNDLE_IDENTIFIER=${{ github.event.inputs.app_id || 'com.yifan147.folia' }}" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee /tmp/xb.log
+          grep -q "BUILD SUCCEEDED" /tmp/xb.log
+          find build -name "*.app" -maxdepth 6 -type d
+
+      - name: Verify app icon
+        run: |
+          set -euo pipefail
+          APP=$(find ios/build/Build/Products -name "Folia.app" -maxdepth 6 -type d | head -1)
+          echo "App: $APP"
+          [ -f "$APP/Assets.car" ] || { echo "::error::Assets.car missing - asset catalog was not compiled"; exit 1; }
+          ls -la "$APP/Assets.car"
+          if ! /usr/libexec/PlistBuddy -c "Print :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles" "$APP/Info.plist"; then
+            echo "::error::CFBundleIcons missing from Info.plist - AppIcon not wired up"
+            exit 1
+          fi
+          echo "app icon compiled into Assets.car"
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP=$(find ios/build/Build/Products -name "Folia.app" -type d | head -1)
+          echo "App: $APP"
+          [ -n "$APP" ] || { echo "::error::Folia.app not found"; exit 1; }
+          rm -rf out && mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out && zip -qry ../Folia-unsigned.ipa Payload && cd ..
+          ls -lh Folia-unsigned.ipa
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist" || true
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist" || true
+          du -sh "$APP"/* | sort -h | tail -6
+
+      - name: Resolve version
+        id: ver
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.release_tag }}"
+          [ -n "$TAG" ] || TAG="v1.0.${{ github.run_number }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "resolved: $TAG"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Folia-unsigned-ipa
+          path: Folia-unsigned.ipa
+          retention-days: 7
+
+      - name: Write release notes
+        if: success()
+        run: |
+          set -euo pipefail
+          SHA=$(shasum -a 256 Folia-unsigned.ipa | awk '{print $1}')
+          SIZE=$(du -h Folia-unsigned.ipa | awk '{print $1}')
+          COMMIT=$(git rev-parse --short HEAD)
+          BUNDLE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" ios/build/Build/Products/*/Folia.app/Info.plist 2>/dev/null || echo "com.yifan147.folia")
+          MINSDK=$(/usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" ios/build/Build/Products/*/Folia.app/Info.plist 2>/dev/null || echo "16.0")
+          cat > /tmp/notes.md <<'NOTES'
+          ## Folia iOS 自包含版 · 酷狗单音源
+
+          这个包里没有任何需要你自己部署的东西：Node 运行时（nodejs-mobile）和酷狗 API 全部打包在 App 内，启动时在本机 8765 端口起一个网关，页面和接口同源。
+
+          ### 安装
+
+          未签名 IPA，需要自签后安装：
+
+          - **AltStore / SideStore**：直接把 ipa 拖进去
+          - **TrollStore**（iOS 14–17 部分版本）：点开即装
+          - **爱思助手 / Sideloadly**：用你自己的 Apple ID 重签，7 天有效
+
+          Bundle ID 是 `com.yifan147.folia`，覆盖安装不会丢数据。
+
+          ### 首次启动
+
+          深色启动页通常 1–3 秒。超过 120 秒会弹错误页，并直接把 `Documents/folia.log` 的最后 24 行贴在屏幕上。
+
+          ### 已知限制
+
+          - 付费 / 版权受限歌曲拿不到播放地址，这是平台侧限制，后端返回空地址，不是链路问题。登录会员账号后，自己权益内的曲目可以正常取到地址。
+          - 数字专辑、地区限制曲目，任何客户端都拿不到。
+          NOTES
+          {
+            echo "mode: self-contained (nodejs-mobile ${{ github.event.inputs.node_version || 'v18.20.4' }})"
+            echo "version: ${{ steps.ver.outputs.tag }}"
+            echo "commit: $COMMIT"
+            echo "bundle_id: $BUNDLE"
+            echo "min_ios: $MINSDK"
+            echo "size: $SIZE"
+            echo "sha256: $SHA"
+            echo "built_at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > build-info.txt
+          {
+            echo "IPA_SHA=$SHA"
+            echo "IPA_SIZE=$SIZE"
+            echo "APP_BUNDLE=$BUNDLE"
+            echo "APP_MINSDK=$MINSDK"
+            echo "BUILD_COMMIT=$COMMIT"
+          } >> "$GITHUB_ENV"
+          cat build-info.txt
+
+      - name: Publish GitHub Release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: Folia 自包含版 ${{ steps.ver.outputs.tag }}
+          body_path: /tmp/notes.md
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: |
+            Folia-unsigned.ipa
+            build-info.txt
+
+      - name: Release summary
+        if: success()
+        run: |
+          set -euo pipefail
+          {
+            echo "### Folia 自包含版 ${{ steps.ver.outputs.tag }}"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 文件 | \`Folia-unsigned.ipa\` ($IPA_SIZE) |"
+            echo "| SHA256 | \`$IPA_SHA\` |"
+            echo "| Bundle ID | \`$APP_BUNDLE\` |"
+            echo "| 最低 iOS | $APP_MINSDK |"
+            echo "| 源码提交 | \`$BUILD_COMMIT\` |"
+            echo "| Node 运行时 | ${{ github.event.inputs.node_version || 'v18.20.4' }} |"
+          } >> "$GITHUB_STEP_SUMMARY"

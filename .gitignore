@@ -1,0 +1,28 @@
+# 依赖
+node_modules/
+.pnp.*
+.yarn/
+
+# 构建产物
+app/dist/
+app/.env
+app/dev-dist/
+ios/build/
+ios/Folia.xcodeproj/
+ios/Folia.xcodeproj/xcuserdata/
+out/
+*.ipa
+*.dSYM.zip
+
+# iOS 运行时：构建时填充，不入库（NodeMobile 53MB、api 依赖 17MB、前端产物 30MB）
+ios/Frameworks/
+ios/Runtime/node/node_modules/
+ios/Runtime/node/www/
+ios/Runtime/node/server.js
+
+# 系统与编辑器
+.DS_Store
+*.swp
+.idea/
+.vscode/
+*.log
