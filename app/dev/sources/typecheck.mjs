@@ -23,7 +23,7 @@ const projects = [
     'packages/folium-source-kit/tsconfig.json',
     ...(hasSourceDirs(path.join(ROOT, 'sources')) ? ['sources/tsconfig.json'] : []),
     'test/fixtures/folium-sources/tsconfig.json',
-];
+].filter((project) => fs.existsSync(path.join(ROOT, project)));
 
 let failed = false;
 for (const project of projects) {

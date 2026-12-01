@@ -275,7 +275,7 @@ export const createAccountReads = <R>(deps: AccountReadsDeps<R>) => {
         if (user) {
             // 打开 App 就把今天的酷狗签到说清楚：「今日已签到」或「签到成功」。签到本身
             // 已由网关在登录态第一次被问到时做完，这里只是把结果说出来。
-            void checkKugouDailySign(provider.id, user.id);
+            void checkKugouDailySign(provider.id, user.id, provider.auth?.getSessionCookie?.());
             return user;
         }
         // The platform names nobody, or refuses the sign-in: the account leaves.

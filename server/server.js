@@ -276,13 +276,23 @@ const AUDIO_PROXY_MAX_HOPS = 4;
 const proxyAudio = (req, res) => {
   let target = '';
   try {
-    target = decodeURIComponent(new URL(req.url, 'http://127.0.0.1').searchParams.get('u') || '');
+    // searchParams 已经解码过一次；只有拿到的还不是完整 URL 时才再解一次——
+    // 对已经解码的串再 decodeURIComponent，遇到裸 % 会抛 URIError，整首歌就 400 了。
+    const raw = new URL(req.url, 'http://127.0.0.1').searchParams.get('u') || '';
+    if (/^https?:\/\//i.test(raw)) {
+      target = raw;
+    } else {
+      try {
+        target = decodeURIComponent(raw);
+      } catch {
+        target = raw;
+      }
+    }
   } catch {
-    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }).end('bad url');
-    return;
+    target = '';
   }
   if (!/^https?:\/\//i.test(target)) {
-    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }).end('unsupported url');
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }).end('bad url');
     return;
   }
 
@@ -585,7 +595,7 @@ const vipEntryOf = (cookie) => {
   return { account, entry: entry && typeof entry === 'object' ? entry : {} };
 };
 
-/** slot 是 'claim'（领当天）或 'upgrade'（升级奖励）。 */
+/** slot 是 'claim'（领当天）、'upgrade'（升级奖励）或 'member'（账号本来就是会员）。 */
 const vipSlotClaimed = (cookie, slot) => {
   const found = vipEntryOf(cookie);
   return Boolean(found) && found.entry[slot] === beijingDay();
@@ -615,28 +625,34 @@ const bumpVipAttempts = (cookie) => {
   writeVipLedger();
 };
 
-/** 返回 true 表示已经拦下（今天这一格用过了），调用方直接结束。 */
-const limitDailyVipClaim = (req, res, pathname) => {
+/**
+ * 前端自己也会打 /youth/day/vip（provider 读账号时那一套），这条请求也由网关接管：
+ * 两边各打一次上游、各写一次账本时，任何一边失败都会把另一边弄脏——最坏的情况是
+ * 上游这次只回了个错误，账本却已经记成「今天领过」，当天再也补不上，整天退回 128。
+ * 所以这里不转发，而是真的走一遍签到，等它走完再按真实结果回包：拿到权益才回
+ * status 1，没拿到就回 status 0。返回 true 表示已经答完，调用方直接结束。
+ */
+const answerDailyVipClaim = async (req, res, pathname) => {
   if (!KUGOU_IS_LITE || !VIP_CLAIM_PATHS.has(pathname)) return false;
   if (!hasKugouSession(req.headers.cookie)) return false;
 
-  const slot = pathname.endsWith('/upgrade') ? 'upgrade' : 'claim';
-  if (!vipSlotClaimed(req.headers.cookie, slot)) {
-    markVipSlot(req.headers.cookie, slot);
-    // 权益变了，账号可取的上限跟着变：清掉按 hash 缓存的旧地址，下一首立即生效
-    res.on('finish', () => {
-      if (res.statusCode === 200) liteAudioCache.clear();
-      log(`vip ${slot}:`, res.statusCode);
+  // 两条路径各自的答案：领当天看 claim 那一格，升级看 upgrade 那一格。
+  // 升级失败时不能回成功——前端会以为换到了概念版权益。
+  const wantsUpgrade = pathname.endsWith('/upgrade');
+  const outcome = await ensureDailyVip(req.headers.cookie, true);
+  const gained = outcome === 'already-member'
+    || (wantsUpgrade ? vipSlotClaimed(req.headers.cookie, 'upgrade') : vipSlotClaimed(req.headers.cookie, 'claim'));
+  const body = JSON.stringify(gained
+    ? { status: 1, error_code: 0, data: [], note: outcome }
+    : { status: 0, error_code: -1, data: [], note: outcome });
+  if (!res.headersSent) {
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(body),
+      'X-Folia-Vip': gained ? 'claimed' : 'failed',
+      'Cache-Control': 'no-store',
     });
-    return false;
   }
-
-  const body = JSON.stringify({ status: 1, error_code: 0, data: [], note: 'already claimed today' });
-  res.writeHead(200, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(body),
-    'X-Folia-Vip': 'daily-limit',
-  });
   res.end(body);
   return true;
 };
@@ -654,6 +670,19 @@ const limitDailyVipClaim = (req, res, pathname) => {
 const LITE_AUDIO_TTL = 10 * 60 * 1000;
 const liteAudioCache = new Map();
 const liteAudioInflight = new Map();
+
+/**
+ * 权益变了就把「地址」这一层全部作废，两个缓存都要清：
+ *   · liteAudioCache：概念版 auth 取到的地址（按 hash + 音质存）
+ *   · responseCache：回落到上游 /song/url 时被通用缓存留下的那份，TTL 有 15 分钟。
+ *     不清的话，刚领到 VIP 的那首歌还会接着播之前的 128，看起来像签到没生效。
+ */
+const invalidateAudioCaches = () => {
+  liteAudioCache.clear();
+  for (const key of Array.from(responseCache.keys())) {
+    if (key.includes(' /song/url')) responseCache.delete(key);
+  }
+};
 
 // 酷狗的音质代号与播放页排序；'high' 是 Hi-Res，比 flac 更高一档。
 // 前端 qualityValue 只发 '128' / '320' / 'flac' / 'high' 四种，其余别名留给别处误传时兜底。
@@ -787,10 +816,13 @@ const kugouUpstreamJson = (path, cookie, timeoutMs = 9000, options = {}) => new 
  * 代价是「刚领完 VIP」的十分钟内还会听到旧音质，所以领取成功会清掉这份缓存。
  */
 const resolveLiteAudio = async (hash, albumId, albumAudioId, cookie, quality) => {
-  const cached = liteAudioCache.get(hash);
+  // 缓存必须区分音质：只按 hash 存的话，用户把设置从标准调到高音质后，
+  // 同一首歌会命中先前那份 128 的地址，界面看着像设置没生效。
+  const key = `${hash}:${quality}`;
+  const cached = liteAudioCache.get(key);
   if (cached && cached.expires > Date.now()) return cached.answer;
 
-  const inflight = liteAudioInflight.get(hash);
+  const inflight = liteAudioInflight.get(key);
   if (inflight) return inflight;
 
   // 分两步而不是直接用 /song/url/auth/merge：那个聚合接口在换票据失败时会往下走一步
@@ -815,17 +847,17 @@ const resolveLiteAudio = async (hash, albumId, albumAudioId, cookie, quality) =>
     const urlPayload = await kugouUpstreamJson(`/song/url/auth?${urlQuery.toString()}`, cookie, 6000);
     const answer = liteAudioAnswer(urlPayload, quality);
     if (answer) {
-      liteAudioCache.set(hash, { answer, expires: Date.now() + LITE_AUDIO_TTL });
+      liteAudioCache.set(key, { answer, expires: Date.now() + LITE_AUDIO_TTL });
       if (liteAudioCache.size > 200) liteAudioCache.delete(liteAudioCache.keys().next().value);
     }
     return answer;
   })();
 
-  liteAudioInflight.set(hash, task);
+  liteAudioInflight.set(key, task);
   try {
     return await task;
   } finally {
-    liteAudioInflight.delete(hash);
+    liteAudioInflight.delete(key);
   }
 };
 
@@ -866,21 +898,30 @@ const VIP_ALREADY_DONE = new Set([131001, 131002]);
  *   /youth/day/vip             领今天那 1 天畅听 VIP（source_id 90139）
  *   /youth/day/vip/upgrade     把这次签到换成概念版 VIP（更高音质）
  * 已经是会员就什么都不用做——领了也是 131001。
+ * 返回结果字符串，调用方据此决定要不要记账（只有成功才记）。
  */
+/** 把今天的签到换成概念版 VIP。失败不影响已经到手的那一天。返回是否真的升级成功。 */
+const upgradeDailyVip = async (cookie, account) => {
+  // userid 显式带上：库从 params.userid 取，缺了会退化成 0，升级直接失败。
+  const query = new URLSearchParams({ ad_type: '1' });
+  if (account) query.set('userid', account);
+  const upgrade = await kugouUpstreamJson(`/youth/day/vip/upgrade?${query.toString()}`, cookie, 8000, { method: 'POST' });
+  const ok = vipSuccessful(upgrade) || VIP_ALREADY_DONE.has(Number(upgrade?.errcode ?? upgrade?.error_code ?? 0));
+  if (!ok) log('vip upgrade refused:', upgrade?.errcode ?? upgrade?.error_code ?? null);
+  return ok;
+};
+
 const claimDailyVip = async (cookie) => {
-  const account = vipAccountOf(cookie);
   const union = await kugouUpstreamJson('/youth/union/vip', cookie, 6000);
   const unionCode = Number(union?.errcode ?? union?.error_code ?? 0);
   if (unionCode !== 0 || !union?.data) {
     log('vip union refused:', unionCode || null);
-    noteVipOutcome(account, 'union-refused', { code: unionCode || null });
-    return false;
+    return 'union-refused';
   }
 
   if (unionVipTypeOf(union) > 0) {
     log('vip: already a member, nothing to claim');
-    noteVipOutcome(account, 'already-member');
-    return true;
+    return 'already-member';
   }
 
   const day = encodeURIComponent(beijingDay());
@@ -888,41 +929,37 @@ const claimDailyVip = async (cookie) => {
   const claimCode = Number(claim?.errcode ?? claim?.error_code ?? 0);
   if (VIP_ALREADY_DONE.has(claimCode)) {
     log('vip: already signed today');
-    noteVipOutcome(account, 'already-signed', { code: claimCode });
   } else if (!vipSuccessful(claim)) {
     log('vip claim refused:', claimCode || claim?.status || null);
-    noteVipOutcome(account, 'claim-refused', { code: claimCode || null });
-    return false;
+    return 'claim-refused';
   } else {
     log('vip: signed today, +1 day');
-    noteVipOutcome(account, 'signed');
   }
 
   // 升级把这次签到换成概念版 VIP；失败不影响已经到手的那一天。
-  // userid 显式带上：库从 params.userid 取，缺了会退化成 0，升级直接失败。
-  const query = new URLSearchParams({ ad_type: '1' });
-  if (account) query.set('userid', account);
-  const upgrade = await kugouUpstreamJson(`/youth/day/vip/upgrade?${query.toString()}`, cookie, 8000, { method: 'POST' });
-  if (!vipSuccessful(upgrade) && !VIP_ALREADY_DONE.has(Number(upgrade?.errcode ?? upgrade?.error_code ?? 0))) {
-    log('vip upgrade refused:', upgrade?.errcode ?? upgrade?.error_code ?? null);
-  } else {
-    noteVipOutcome(account, 'upgraded');
-  }
-  return true;
+  const upgraded = await upgradeDailyVip(cookie, vipAccountOf(cookie));
+  if (VIP_ALREADY_DONE.has(claimCode)) return 'already-signed';
+  return upgraded ? 'signed' : 'signed-no-upgrade';
 };
 
 /**
  * 播放前保证今天有 VIP。一天只走一次流程，成不成都记账——失败了重试大概率还是失败，
  * 只会把账号问进风控。前端那条 /youth/day/vip 走同一本账，谁先到算谁领过。
+ * 返回结果字符串：账本为什么是这个状态，界面可以照着说。
  */
 const ensureDailyVip = async (cookie, waitFully = false) => {
-  if (!KUGOU_IS_LITE) return;
-  if (!hasKugouSession(cookie)) return;
-  if (vipSlotClaimed(cookie, 'claim')) return;
-  if (vipAttemptsOf(cookie) >= VIP_ATTEMPT_LIMIT) return;
+  if (!KUGOU_IS_LITE) return 'unsupported';
+  if (!hasKugouSession(cookie)) return 'signed-out';
+
+  const claimDone = vipSlotClaimed(cookie, 'claim');
+  const upgradeDone = vipSlotClaimed(cookie, 'upgrade');
+  if (claimDone && upgradeDone) return 'already-signed';
+  // 账号本来就是会员：今天不用签，也不该说成「签到成功」
+  if (!claimDone && vipSlotClaimed(cookie, 'member')) return 'already-member';
+  if (vipAttemptsOf(cookie) >= VIP_ATTEMPT_LIMIT) return claimDone ? 'already-signed' : 'exhausted';
 
   const account = vipAccountOf(cookie);
-  if (!account) return;
+  if (!account) return 'signed-out';
 
   // 领取要串三次上游（查会员 → 领 → 升级），慢网下三五秒。第一首歌不能为它干等：
   // 超过这个时间就先放行，让这首歌按现有权益播，领取在后台跑完再清缓存，下一首生效。
@@ -935,28 +972,45 @@ const ensureDailyVip = async (cookie, waitFully = false) => {
 
   const running = vipClaims.get(account);
   if (running) {
+    // 等别的请求跑完，结果以账本为准（它可能是刚签上的，也可能是失败的）
     await settle(running);
-    return;
+    return vipSlotClaimed(cookie, 'claim') ? 'already-signed' : 'failed';
   }
 
   const task = (async () => {
-    const ok = await claimDailyVip(cookie);
-    if (ok) {
+    // 签过了但升级没成（上一次升级接口失败）：只补升级，不再去领一次
+    const outcome = claimDone
+      ? (await upgradeDailyVip(cookie, account) ? 'already-signed' : 'upgrade-failed')
+      : await claimDailyVip(cookie);
+
+    // 只有真正拿到权益才记账：失败也写「已领」的话，当天就再也补不上了。
+    // 「本来就是会员」单独记一格，不写成签到——那是两件事，界面上不能混。
+    if (outcome === 'signed' || outcome === 'already-signed') {
       markVipSlot(cookie, 'claim');
       markVipSlot(cookie, 'upgrade');
-      // 权益变了，按 hash 缓存的旧地址（可能是非会员档）全部作废
-      liteAudioCache.clear();
+      // 权益变了，已经取到的地址（可能是非会员档）全部作废，下一首立即生效
+      invalidateAudioCaches();
+    } else if (outcome === 'signed-no-upgrade') {
+      markVipSlot(cookie, 'claim');
+      invalidateAudioCaches();
+    } else if (outcome === 'already-member') {
+      markVipSlot(cookie, 'member');
     } else {
       // 失败了不封死：今天还有两次机会，下一首再试
       bumpVipAttempts(cookie);
     }
-    log('vip ensured:', ok, `${account.slice(0, 6)} attempts=${vipAttemptsOf(cookie)}`);
-  })()
-    .catch((error) => log('vip ensure failed:', error && error.message ? error.message : error))
-    .finally(() => vipClaims.delete(account));
+    log('vip ensured:', outcome, `${account.slice(0, 6)} attempts=${vipAttemptsOf(cookie)}`);
+    noteVipOutcome(account, outcome);
+    return outcome;
+  })().catch((error) => {
+    log('vip ensure failed:', error && error.message ? error.message : error);
+    return 'failed';
+  }).finally(() => vipClaims.delete(account));
 
   vipClaims.set(account, task);
-  await settle(task);
+  const settled = await settle(task);
+  // 超时先放行时 settled 是 undefined：账本还没写，如实说「还没定」
+  return typeof settled === 'string' ? settled : 'pending';
 };
 
 /**
@@ -966,32 +1020,40 @@ const ensureDailyVip = async (cookie, waitFully = false) => {
  */
 const answerDailySign = async (req, res, target) => {
   const account = target.searchParams.get('userid') || vipAccountOf(req.headers.cookie);
-  const claimed = () => Boolean(account) && readVipLedger().accounts[account]?.claim === beijingDay();
+  const entryOf = () => (account ? readVipLedger().accounts[account] : undefined);
+  const signedToday = () => entryOf()?.claim === beijingDay();
+  const upgradedToday = () => entryOf()?.upgrade === beijingDay();
+  const memberToday = () => entryOf()?.member === beijingDay();
 
-  let action = 'unknown';
+  let action;
   if (!KUGOU_IS_LITE) {
     action = 'unsupported';
   } else if (!account) {
     action = 'signed-out';
-  } else if (claimed()) {
+  } else if (signedToday()) {
     action = 'already-signed';
+    // 签过了但当天那次升级没成：后台补一次，不拖住这次回答
+    if (!upgradedToday() && hasKugouSession(req.headers.cookie)) {
+      ensureDailyVip(req.headers.cookie).catch(() => {});
+    }
+  } else if (memberToday()) {
+    action = 'member';
   } else if (hasKugouSession(req.headers.cookie)) {
-    await ensureDailyVip(req.headers.cookie, true);
-    action = claimed() ? 'signed' : 'failed';
+    // 等「查会员 → 领当天 → 升级」真正走完再答；结果以账本为准
+    const outcome = await ensureDailyVip(req.headers.cookie, true);
+    if (outcome === 'signed' || outcome === 'signed-no-upgrade') action = 'signed';
+    else if (outcome === 'already-signed') action = 'already-signed';
+    else if (outcome === 'already-member') action = 'member';
+    else action = signedToday() ? 'already-signed' : 'failed';
   } else {
-    // 没有 cookie：可能是网关刚在别的请求里签着，等它落地再答。
+    // 浏览器侧没带 cookie（token 不在 127.0.0.1 这个域上）：可能是网关刚在
+    // 别的请求里签着，等它落地再答；等不到就如实说不知道，不编一个结果。
     const running = vipClaims.get(account);
     if (running) await running.catch(() => {});
-    action = claimed() ? 'signed' : 'failed';
+    action = signedToday() ? 'already-signed' : memberToday() ? 'member' : 'unknown';
   }
 
-  if (action === 'signed' && vipLastOutcome && vipLastOutcome.account === String(account).slice(0, 8)
-    && !['signed', 'upgraded'].includes(vipLastOutcome.action)) {
-    // 这次不是新签的，只是账本里已经有今天的记录
-    action = 'already-signed';
-  }
-
-  const body = JSON.stringify({ status: 1, signed: claimed(), action, day: beijingDay() });
+  const body = JSON.stringify({ status: 1, signed: signedToday(), action, day: beijingDay() });
   if (!res.headersSent) {
     res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
@@ -1084,8 +1146,8 @@ const proxyToKugou = async (req, res) => {
     return;
   }
 
-  // 每日 VIP：今天额度用完就直接回包，不再打上游
-  if (limitDailyVipClaim(req, res, pathname)) return;
+  // 前端那条 /youth/day/vip（读账号时自己会调）交给同一套流程，账号状态只有一个来源
+  if (await answerDailyVipClaim(req, res, pathname)) return;
 
   // 一打开 App 就开始签：读账号 / 查会员是登录态刚就绪的信号。不等结果，也不影响
   // 这次响应；成不成都记在账本里，失败的话下一首取址还有机会再试。
@@ -1262,7 +1324,7 @@ const server = http.createServer((req, res) => {
     const payload = {
       platform: KUGOU_PLATFORM,
       day: beijingDay(),
-      limitPerDay: VIP_ATTEMPT_LIMIT,
+      attemptsPerDay: VIP_ATTEMPT_LIMIT,
       accounts: readVipLedger().accounts,
       last: vipLastOutcome,
     };

@@ -3917,6 +3917,11 @@ export interface FoliumSourceKeptAccount {
 export interface FoliumSourceAuth {
     /** Who is signed in; null for nobody. */
     getLoginStatus(): Promise<FoliumSourceUser | null>;
+    /**
+     * The sign-in's cookie header, for a check the host makes against the source's own service.
+     * Synchronous; the empty string when there is no account.
+     */
+    getSessionCookie?(): string;
     /** Signs out. The host stops showing the account as soon as this is called. */
     logout(): Promise<void>;
     /** The source names nobody, or refuses the sign-in: drop what is kept of it. */

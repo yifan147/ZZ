@@ -1597,6 +1597,8 @@ export const createKugouSource = (env: KugouSourceTexts, transport: KugouTranspo
             },
             'auth@1': {
                 getLoginTexts: () => ({ title: env.text('login.title'), note: env.text('login.note') }),
+                // 页面域（127.0.0.1）拿不到 .kugou.com 的 cookie，网关的签到自查要靠它
+                getSessionCookie: () => transport.sessionCookie(),
                 async getLoginStatus() {
                     const userId = getKugouUserId();
                     console.info('[KugouProvider] login-status:start', {

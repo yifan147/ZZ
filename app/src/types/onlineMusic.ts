@@ -781,6 +781,12 @@ export type LoginSelfCheckResult = {
 export interface OnlineAuthProvider {
     getLoginStatus(): Promise<ProviderUser | null>;
     /**
+     * The sign-in's cookie header, where the host must hand it to a check of its own (the desktop
+     * runtime's daily sign-in check). Synchronous; '' when there is no account, undefined where
+     * the platform has none to give.
+     */
+    getSessionCookie?(): string;
+    /**
      * The listener signs out. The account leaves the screen as soon as this is called, and what
      * shows the account asks the adapter again then: whatever the adapter answers such questions
      * from is dropped before the first wait in here (account/accountRead.ts).

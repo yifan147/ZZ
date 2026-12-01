@@ -17,22 +17,35 @@ const apiBase = (): string => {
     return configured || '/api/kugou';
 };
 
-type SignAction = 'signed' | 'already-signed' | 'failed' | 'signed-out' | 'unsupported' | 'unknown';
+type SignAction = 'signed' | 'already-signed' | 'member' | 'failed' | 'signed-out' | 'unsupported' | 'unknown';
 
 /**
  * 只有酷狗走这条路（概念版的每日签到）。其他平台或签过之后直接返回。
  * 失败不提示：网关下一首取址前还会补，播放时也不会因此中断。
  */
-export const checkKugouDailySign = async (providerId: string, userId: string | number | undefined): Promise<void> => {
+export const checkKugouDailySign = async (
+    providerId: string,
+    userId: string | number | undefined,
+    sessionCookie?: string,
+): Promise<void> => {
     if (providerId !== 'kugou' || spoken) return;
-    spoken = true;
 
     try {
-        const query = userId ? `?userid=${encodeURIComponent(String(userId))}` : '';
+        const params = new URLSearchParams();
+        if (userId) params.set('userid', String(userId));
+        // 页面在 127.0.0.1 上，发不到 .kugou.com 的 cookie；不带上它，网关只能干看着账本，
+        // 签不了也答不出「今天签没签」。这串 cookie 和每次取地址时带的是同一份。
+        if (sessionCookie) params.set('cookie', sessionCookie);
+        const query = params.toString() ? `?${params.toString()}` : '';
         const response = await fetch(`${apiBase()}/__signday${query}`, { credentials: 'include' });
+        // 网关还没起来（首启那一两秒）就先不算说过：账号读取还会再来一次，
+        // 那次要能继续问，不然启动时网络抖一下，这一天都看不到提示。
         if (!response.ok) return;
         const body = await response.json() as { action?: SignAction; signed?: boolean };
         const action = body.action ?? 'unknown';
+        // 没问出个所以然（网关还没签完、账本里也没有）就先不记作说过，下一次账号读取再问
+        if (action === 'unknown' || action === 'failed') return;
+        spoken = true;
 
         if (action === 'signed') {
             setStatusMessage({
@@ -45,6 +58,14 @@ export const checkKugouDailySign = async (providerId: string, userId: string | n
             setStatusMessage({
                 type: 'info',
                 text: '今日已签到',
+                providerId: 'kugou',
+                durationMs: 2600,
+            });
+        } else if (action === 'member') {
+            // 账号本来就有会员：今天不需要签到，也不该说成「签到成功」
+            setStatusMessage({
+                type: 'info',
+                text: 'VIP 有效，今日无需签到',
                 providerId: 'kugou',
                 durationMs: 2600,
             });

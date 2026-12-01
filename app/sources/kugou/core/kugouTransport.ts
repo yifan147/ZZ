@@ -208,6 +208,8 @@ export interface KugouTransport {
     userId(): string;
     /** The web session's token, for the requests that take it as a parameter; the desktop keeps it in main. */
     sessionToken(): string | undefined;
+    /** The whole session as a cookie header ('' for none): what the Windows/mobile service wants on every call. */
+    sessionCookie(): string;
     /** The account goes from this window: the sign-out, or a sign-in KuGou no longer takes. */
     forgetAccount(): void;
     getAvailability(): FoliumSourceAvailability;
@@ -351,6 +353,7 @@ export const createDesktopKugouTransport = (env: KugouTransportEnv): KugouTransp
         hasVipSession: () => Boolean(store.get('userid')),
         userId: () => store.get('userid') ?? '',
         sessionToken: () => undefined,
+        sessionCookie: () => '',
         forgetAccount() {
             dropRendererCredentials();
             forgetSignedInAccountId();
@@ -547,6 +550,7 @@ export const createWebKugouTransport = (env: KugouTransportEnv, web: KugouWebEnv
         hasVipSession: () => /(?:^|;)\s*vip_token=[^;\s]+/i.test(getWebSessionCookie()),
         userId: () => store.get('userid') ?? '',
         sessionToken: () => store.get('token') ?? undefined,
+        sessionCookie: () => getWebSessionCookie(),
         forgetAccount: forgetWebSession,
         getAvailability: () => (base ? { configured: true } : { configured: false, reason: 'not-configured' }),
     };

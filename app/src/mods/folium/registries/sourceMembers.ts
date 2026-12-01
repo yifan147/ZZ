@@ -120,6 +120,7 @@ export const FOLIUM_SOURCE_MEMBER_DESTINATIONS = Object.freeze({
     } satisfies Destinations<OnlineSongMetadataProvider>,
     OnlineAuthProvider: {
         getLoginStatus: 'auth@1.getLoginStatus',
+        getSessionCookie: 'auth@1.getSessionCookie',
         logout: 'auth@1.logout',
         signInRanOut: 'auth@1.signInRanOut',
         showsKeptAccountAtStart: 'auth@1.showsKeptAccountAtStart',

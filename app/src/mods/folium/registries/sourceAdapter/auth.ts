@@ -78,6 +78,7 @@ const setupOf = (kit: SourceAdapterKit, value: unknown): ProviderSetupView | nul
 export const buildAuth = (kit: SourceAdapterKit, auth: FoliumSourceAuth): OnlineAuthProvider => {
     const { modId, hostId } = kit.context;
     const bound = {
+        getSessionCookie: auth.getSessionCookie?.bind(auth),
         signInRanOut: auth.signInRanOut?.bind(auth),
         oldKeptAccount: auth.oldKeptAccount?.bind(auth),
         forgetOldKeptAccount: auth.forgetOldKeptAccount?.bind(auth),
@@ -177,12 +178,14 @@ export const buildAuth = (kit: SourceAdapterKit, auth: FoliumSourceAuth): Online
         signInRanOut, oldKeptAccount, forgetOldKeptAccount, getLoginTexts, getLoginMethods, resolveLoginMethods, startLogin,
         getLoginForm, submitLoginForm, createQr, openLoginPage, opensLoginPageItself, checkLogin, cancelLogin, getLoginTtlMs,
         getLoginDiagnostics, canRunLoginSelfCheck, runLoginSelfCheck, checkAfterLogin, getSetup, runSetupAction,
+        getSessionCookie,
     } = bound;
     const built: OnlineAuthProvider = {
         getLoginStatus: async () => {
             const user = record(await kit.run('getLoginStatus', () => auth.getLoginStatus()));
             return user ? toHostUser(user) : null;
         },
+        ...(getSessionCookie ? { getSessionCookie: kit.sync('getSessionCookie', () => getSessionCookie(), () => '') } : {}),
         logout: async () => {
             await kit.run('logout', () => auth.logout());
         },
