@@ -66,7 +66,7 @@ xcodebuild -project Folia.xcodeproj -scheme Folia -configuration Release \
 | 免费听 | 登录态下 `/song/url` 先换 auth 票据走 `/song/url/auth`，非会员也能拿完整标准音质；拿不到再回退原接口 |
 | 音质 | 前端要哪一档就透传哪一档（`128` / `320` / `flac` / `high`），回包按上游真正给的标；领了当天 VIP 就能拿到 320 / 无损 |
 | 设备身份 | guid / dev / webgl 指纹首次生成后落盘复用，避免「每次请求换一台机器」触发的 20028 风控 |
-| 每日 VIP | 读账号时领、播放前按北京自然日补领（跨过午夜也补）；领到后清取址缓存，下一首即生效；网关一天最多放两次上游 |
+| 每日 VIP | 网关在登录态取址前按北京自然日补领（跨过午夜也补），领到后清取址缓存，下一首即生效；一账号一天只打一次上游 |
 | 登录态 | 酷狗 cookie 合并：设备 cookie → 前端 cookie → 请求头补键，删掉 query 里的旧副本 |
 | 冷启动 | 网关懒启动，只有一个 provider 时无额外等待；WKWebView 轮询 `/__health` |
 | 闪退 | WebContent 进程终止自动重载；Node 侧只跑单服务，常驻约 69 MB |

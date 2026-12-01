@@ -495,52 +495,76 @@ const CACHEABLE = [
 
 const cacheRuleFor = (pathname) => CACHEABLE.find(([pattern]) => pattern.test(pathname))?.[1] ?? 0;
 
-// ---------------------------------------------------------------- 每日 VIP 限流
+// ---------------------------------------------------------------- 每日 VIP
 //
-// 前端每读一次账号都会查概念版会员：不是会员就领当天的一天 VIP，再「升级」。
-// 这本来只该一天一次，但 App 一天开十次就会问十次——酷狗对这类接口有频率风控，
-// 问多了轻则拒绝，重则整个账号进风控名单。这里按北京时间的自然日计数，
-// 一天最多放行两次（领取 + 升级），之后直接回一个成功空包，不再打上游。
+// 概念版的「一天 VIP」是领了才有：没领的时候取址只给 128，320 / 无损一律拿不到。
+// 前端只在读账号那一刻领一次，App 挂着过夜就再没人领；读账号和播放之间也没有先后保证。
+// 所以把「保证今天有 VIP」收进网关：登录态取址前先看账本，今天没走过就自己领一次，
+// 领完清掉取址缓存。前端即使完全不碰这件事，第二天的 320 / 无损也照样能出。
+//
+// 账本按 userid + 北京自然日记，领取和升级各占一格：一天里无论前端先到还是网关先到，
+// 都只真打一次上游——酷狗对这两个接口有频率风控，多问只会把账号问进黑名单。
 const VIP_CLAIM_PATHS = new Set(['/youth/day/vip', '/youth/day/vip/upgrade']);
-const VIP_CLAIM_LIMIT = 2;
 const vipClaimFile = path.join(DATA.root, 'kugou-vip-claim.json');
 
 const beijingDay = () => new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
-const readVipClaim = () => {
+const readVipLedger = () => {
   try {
     const saved = JSON.parse(fs.readFileSync(vipClaimFile, 'utf8'));
-    if (saved && saved.day === beijingDay()) return saved;
+    if (saved && saved.day === beijingDay() && saved.accounts && typeof saved.accounts === 'object') {
+      return { day: saved.day, accounts: saved.accounts };
+    }
   } catch {
     // 首次，或跨天了
   }
-  return { day: beijingDay(), count: 0 };
+  return { day: beijingDay(), accounts: {} };
 };
 
-const writeVipClaim = (state) => {
+const writeVipLedger = (ledger) => {
   try {
-    fs.writeFileSync(vipClaimFile, JSON.stringify(state));
+    fs.writeFileSync(vipClaimFile, JSON.stringify(ledger));
   } catch (error) {
-    log('vip claim state not saved:', error.message);
+    log('vip ledger not saved:', error.message);
   }
 };
 
-/** 返回 true 表示已经拦下（今天额度用完），调用方直接结束。 */
+const vipAccountOf = (cookie) => {
+  const map = parseCookieHeader(cookie);
+  return map.get('userid') || map.get('kugouid') || '';
+};
+
+/** slot 是 'claim'（领当天）或 'upgrade'（升级奖励）。 */
+const vipSlotClaimed = (cookie, slot) => {
+  const account = vipAccountOf(cookie);
+  if (!account) return false;
+  const entry = readVipLedger().accounts[account];
+  return Boolean(entry) && entry[slot] === beijingDay();
+};
+
+const markVipSlot = (cookie, slot) => {
+  const account = vipAccountOf(cookie);
+  if (!account) return;
+  const ledger = readVipLedger();
+  const entry = ledger.accounts[account] || {};
+  entry[slot] = beijingDay();
+  ledger.accounts[account] = entry;
+  writeVipLedger(ledger);
+};
+
+/** 返回 true 表示已经拦下（今天这一格用过了），调用方直接结束。 */
 const limitDailyVipClaim = (req, res, pathname) => {
   if (!KUGOU_IS_LITE || !VIP_CLAIM_PATHS.has(pathname)) return false;
   if (!hasKugouSession(req.headers.cookie)) return false;
 
-  // 领到当天 VIP 以后，账号的可取音质上限变了：把按 hash 缓存的旧地址清掉，
-  // 否则刚领完的那十分钟里还是按非会员的 128 播。
-  res.on('finish', () => {
-    if (res.statusCode === 200) liteAudioCache.clear();
-  });
-
-  const state = readVipClaim();
-  if (state.count < VIP_CLAIM_LIMIT) {
-    state.count += 1;
-    writeVipClaim(state);
-    res.on('finish', () => log(`vip claim #${state.count}:`, pathname, res.statusCode));
+  const slot = pathname.endsWith('/upgrade') ? 'upgrade' : 'claim';
+  if (!vipSlotClaimed(req.headers.cookie, slot)) {
+    markVipSlot(req.headers.cookie, slot);
+    // 权益变了，账号可取的上限跟着变：清掉按 hash 缓存的旧地址，下一首立即生效
+    res.on('finish', () => {
+      if (res.statusCode === 200) liteAudioCache.clear();
+      log(`vip ${slot}:`, res.statusCode);
+    });
     return false;
   }
 
@@ -645,15 +669,18 @@ const liteAudioAnswer = (payload, requested) => {
   };
 };
 
-const kugouUpstreamJson = (path, cookie, timeoutMs = 9000) => new Promise((resolve) => {
+const kugouUpstreamJson = (path, cookie, timeoutMs = 9000, options = {}) => new Promise((resolve) => {
   let settled = false;
   const done = (value) => {
     if (settled) return;
     settled = true;
     resolve(value);
   };
+  const headers = { ...(options.headers || {}) };
+  if (cookie) headers.cookie = cookie;
+  if (options.body) headers['content-length'] = Buffer.byteLength(options.body);
   const request = http.request(
-    { host: HOST, port: KUGOU_PORT, path, method: 'GET', headers: cookie ? { cookie } : {}, agent: API_AGENT },
+    { host: HOST, port: KUGOU_PORT, path, method: options.method || 'GET', headers, agent: API_AGENT },
     (answer) => {
       const chunks = [];
       let size = 0;
@@ -677,7 +704,7 @@ const kugouUpstreamJson = (path, cookie, timeoutMs = 9000) => new Promise((resol
     done(null);
   });
   request.on('error', () => done(null));
-  request.end();
+  request.end(options.body || undefined);
 });
 
 /**
@@ -730,6 +757,87 @@ const resolveLiteAudio = async (hash, albumId, albumAudioId, cookie, quality) =>
   }
 };
 
+// 概念版会员状态：老版直给 vip_type，新版把权益放在 busi_vip 列表里
+const unionVipTypeOf = (payload) => {
+  const data = payload?.data;
+  if (!data || typeof data !== 'object') return 0;
+  const direct = Number(data.vip_type ?? data.vipType ?? data.is_vip ?? 0);
+  if (direct > 0) return direct;
+  const list = Array.isArray(data.busi_vip) ? data.busi_vip : [];
+  return list.some((entry) => Number(entry?.is_vip ?? entry?.vip_type ?? 0) > 0) ? 1 : 0;
+};
+
+const vipSuccessful = (payload) => (
+  Number(payload?.errcode ?? payload?.error_code ?? 0) === 0
+  && Number(payload?.status ?? payload?.data?.status ?? 1) === 1
+);
+
+const vipClaims = new Map(); // userid → Promise：同一账号并发取址只领一次
+
+/** 走一遍「查会员 → 领当天 → 升级」。已经是会员就只补升级，不再领。 */
+const claimDailyVip = async (cookie) => {
+  const union = await kugouUpstreamJson('/youth/union/vip', cookie, 6000);
+  if (Number(union?.errcode ?? union?.error_code ?? 0) !== 0 || !union?.data) {
+    log('vip union refused:', union?.errcode ?? union?.error_code ?? null);
+    return false;
+  }
+
+  if (unionVipTypeOf(union) === 0) {
+    const day = encodeURIComponent(beijingDay());
+    const claim = await kugouUpstreamJson(`/youth/day/vip?receive_day=${day}`, cookie, 8000, { method: 'POST' });
+    if (!vipSuccessful(claim)) {
+      log('vip claim refused:', claim?.errcode ?? claim?.error_code ?? claim?.status ?? null);
+      return false;
+    }
+  }
+
+  // 升级把当天的听歌奖励换成 VIP 时长，失败了不影响已经领到的那一天
+  const upgrade = await kugouUpstreamJson('/youth/day/vip/upgrade', cookie, 8000, { method: 'POST' });
+  if (!vipSuccessful(upgrade)) log('vip upgrade refused:', upgrade?.errcode ?? upgrade?.error_code ?? null);
+  return true;
+};
+
+/**
+ * 播放前保证今天有 VIP。一天只走一次流程，成不成都记账——失败了重试大概率还是失败，
+ * 只会把账号问进风控。前端那条 /youth/day/vip 走同一本账，谁先到算谁领过。
+ */
+const ensureDailyVip = async (cookie) => {
+  if (!KUGOU_IS_LITE) return;
+  if (!hasKugouSession(cookie)) return;
+  if (vipSlotClaimed(cookie, 'claim')) return;
+
+  const account = vipAccountOf(cookie);
+  if (!account) return;
+
+  // 领取要串三次上游（查会员 → 领 → 升级），慢网下三五秒。第一首歌不能为它干等：
+  // 超过这个时间就先放行，让这首歌按现有权益播，领取在后台跑完再清缓存，下一首生效。
+  const SETTLE_MS = 2500;
+  const settleWithin = (promise) => Promise.race([
+    promise,
+    new Promise((resolve) => setTimeout(resolve, SETTLE_MS).unref?.()),
+  ]);
+
+  const running = vipClaims.get(account);
+  if (running) {
+    await settleWithin(running);
+    return;
+  }
+
+  const task = (async () => {
+    const ok = await claimDailyVip(cookie);
+    markVipSlot(cookie, 'claim');
+    markVipSlot(cookie, 'upgrade');
+    // 权益变了，按 hash 缓存的旧地址（可能是非会员档）全部作废
+    if (ok) liteAudioCache.clear();
+    log('vip ensured:', ok, account.slice(0, 6));
+  })()
+    .catch((error) => log('vip ensure failed:', error && error.message ? error.message : error))
+    .finally(() => vipClaims.delete(account));
+
+  vipClaims.set(account, task);
+  await settleWithin(task);
+};
+
 const tryLiteAuthAudio = async (req, res, targetPath) => {
   let parsed;
   try {
@@ -742,6 +850,9 @@ const tryLiteAuthAudio = async (req, res, targetPath) => {
   const hash = (parsed.searchParams.get('hash') || '').toLowerCase();
   if (!hash) return false;
   if (!hasKugouSession(req.headers.cookie)) return false;
+
+  // 概念版的一天 VIP：今天还没走过就先领，领完这一首先按新权益取
+  await ensureDailyVip(req.headers.cookie);
 
   const quality = liteQualityOf(parsed.searchParams.get('quality'));
   const answer = await resolveLiteAudio(
