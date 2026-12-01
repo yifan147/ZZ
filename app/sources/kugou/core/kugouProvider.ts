@@ -70,6 +70,12 @@ const audioUrlOf = (raw: unknown): string | undefined => {
  */
 export const kugouPlaybackUrl = (url: string, runtime: 'electron' | 'web'): string => {
     if (runtime !== 'web') return url;
+    // 自包含包：地址马上会被包成同源 /__audio?u=…，真正发请求的是本机 Node，页面上不存在混合内容问题。
+    // 这条路上不能升 https——概念版 CDN（fs.youthandroid*.kugou.com）只开 http，升上去稳定 502，
+    // 播放器拿到空响应就是 MEDIA_ERR_SRC_NOT_SUPPORTED（表现：每首歌都放不出来）。
+    const embedded = typeof window !== 'undefined'
+        && (window as unknown as { __FOLIA_EMBEDDED__?: boolean }).__FOLIA_EMBEDDED__ === true;
+    if (embedded) return url;
     try {
         const parsed = new URL(url);
         return parsed.protocol === 'http:' && parsed.hostname.startsWith('fs.') && parsed.hostname.endsWith('.kugou.com')

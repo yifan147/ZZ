@@ -289,7 +289,21 @@ const proxyAudio = (req, res) => {
   let aborted = false;
   res.on('close', () => { aborted = true; });
 
-  const hop = (url, depth) => {
+  // 同一个域名不一定两个协议都开着：概念版把音频放在 fs.youthandroid*.kugou.com，
+  // 那台机器只应答 http，拿 https 去问会稳定回 502（0 字节）。播放器收到空响应就是
+  // MEDIA_ERR_SRC_NOT_SUPPORTED —— 界面上看起来像「每首歌都放不出来」。
+  // 所以 5xx 或连不上时，换另一个协议再问一次，问的还是同一条音轨。
+  const swapScheme = (raw) => {
+    try {
+      const swapped = new URL(raw);
+      swapped.protocol = swapped.protocol === 'https:' ? 'http:' : 'https:';
+      return swapped.toString();
+    } catch {
+      return '';
+    }
+  };
+
+  const hop = (url, depth, schemeSwapped = false) => {
     if (aborted) return;
     let parsed;
     try {
@@ -326,6 +340,17 @@ const proxyAudio = (req, res) => {
           hop(new URL(answer.headers.location, url).toString(), depth + 1);
           return;
         }
+        if (status >= 500 && !schemeSwapped) {
+          const other = swapScheme(url);
+          if (other) {
+            answer.resume();
+            log('audio upstream', status, 'retry as', other.slice(0, 8));
+            hop(other, depth, true);
+            return;
+          }
+        }
+        // 4xx 也要留痕：403 是签名/防盗链，404 是地址过期，看域名就能分辨该查哪一边。
+        if (status >= 400) log('audio upstream', status, parsed.hostname);
         const out = {
           'Content-Type': answer.headers['content-type'] || 'audio/mpeg',
           'Accept-Ranges': answer.headers['accept-ranges'] || 'bytes',
@@ -361,6 +386,14 @@ const proxyAudio = (req, res) => {
     upstream.on('error', (error) => {
       clearTimeout(watchdog);
       if (aborted) return;
+      if (!schemeSwapped) {
+        const other = swapScheme(url);
+        if (other) {
+          log('audio proxy failed:', error.message, '- retry as', other.slice(0, 8));
+          hop(other, depth, true);
+          return;
+        }
+      }
       log('audio proxy failed:', error.message, `(${Date.now() - startedAt}ms)`);
       if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end(`audio proxy failed: ${error.message}`);
@@ -659,9 +692,18 @@ const firstPlayableUrl = (payload) => {
  * 前端靠这几个字段决定「这是标准音质还是无损」，猜错就会把 128 当 flac 播、或者把 flac 降级重取。
  * 判不出来就退回请求时那一档——至少不会凭空拔高。
  */
-const liteAudioQualityOf = (payload, requested) => {
+const liteAudioQualityOf = (payload, requested, url = '') => {
   const explicit = String(payload?.quality ?? payload?.data?.quality ?? '').toLowerCase();
   if (explicit in LITE_QUALITY_RANK) return explicit;
+
+  // 文件名里写着真实档位：…_pi411_mx0_qu320_… 是 320kbps，_mx0_ 表示没有 Hi-Res。
+  // 这是最硬的一条证据，比回包的 bitrate 字段可靠（概念版经常不给 bitrate）。
+  const named = /_qu(\d+)_/i.exec(url);
+  if (named) {
+    const kbps = Number(named[1]);
+    // 酷狗自己的档位号：128 / 320 / 1000 起是无损（FLAC），2000 上下是 Hi-Res。
+    if (Number.isFinite(kbps) && kbps > 0) return kbps >= 1000 ? 'flac' : kbps >= 300 ? '320' : '128';
+  }
 
   let bitrate = Number(payload?.bitrate ?? payload?.bitRate ?? payload?.data?.bitrate ?? 0);
   if (!Number.isFinite(bitrate) || bitrate <= 0) return requested;
@@ -681,7 +723,7 @@ const liteAudioAnswer = (payload, requested) => {
   const url = firstPlayableUrl(payload);
   if (!url) return null;
   const source = payload?.data && typeof payload.data === 'object' ? payload.data : payload;
-  const quality = liteAudioQualityOf(source, requested);
+  const quality = liteAudioQualityOf(source, requested, url);
   const fileSize = Number(source?.fileSize ?? source?.file_size ?? 0);
   const timeLength = Number(source?.timeLength ?? source?.time_length ?? 0);
   const bitrate = Number(source?.bitrate ?? source?.bitRate ?? 0);
