@@ -4,6 +4,6 @@
   "version": "1.0.0",
   "description": "Folia iOS embedded music API runtime (kugou only)",
   "dependencies": {
-    "kugoumusicapi": "https://github.com/MakcRe/KuGouMusicApi/archive/refs/tags/v1.6.0.tar.gz"
+    "kugoumusicapi": "https://github.com/MakcRe/KuGouMusicApi/archive/refs/tags/v1.6.3.tar.gz"
   }
 }

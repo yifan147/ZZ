@@ -22,12 +22,26 @@ const path = require('path');
 const os = require('os');
 const http = require('http');
 const https = require('https');
+const crypto = require('crypto');
 
 const ROOT = __dirname;
 const WWW = process.env.FOLIA_WWW || path.join(ROOT, 'www');
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.FOLIA_PORT || 8765);
 const KUGOU_PORT = Number(process.env.FOLIA_KUGOU_PORT || 3100);
+
+// 走酷狗概念版（lite）协议而不是标准版。
+//
+// 概念版是酷狗自己的一个客户端形态：它的「免费听」策略让**非会员**也能拿完整标准音质
+// （标准版只给 60 秒试听），会员还能拿 320 / 无损。另外 /youth/* 这套权益接口只在
+// 概念版 appid 下有效——前端登录后自动领当天 VIP 走的就是它。
+//
+// 这个环境变量必须在 KuGouMusicApi 被 require 之前设好：它的 util/helper.js、util/crypto.js
+// 在模块顶层就把 appid / clientver / 签名密钥按 platform 定下来了，之后再改不生效。
+// 想退回标准版：FOLIA_KUGOU_PLATFORM=standard。
+const KUGOU_PLATFORM = process.env.FOLIA_KUGOU_PLATFORM || 'lite';
+const KUGOU_IS_LITE = KUGOU_PLATFORM === 'lite';
+process.env.platform = KUGOU_PLATFORM;
 
 // 第三方包每个请求都打一行 [OK]，在 iOS 上这行会落到文件里，纯 I/O 开销。
 const rawConsoleLog = console.log.bind(console);
@@ -86,6 +100,41 @@ const DATA = {
   tmpdir: os.tmpdir(),
   cwd: (() => { try { return process.cwd(); } catch { return '?'; } })(),
 };
+
+// ---------------------------------------------------------------- 设备身份
+//
+// 酷狗把「设备」当风控的第一道门。KuGouMusicApi 的 KUGOU_API_WEBGL 指纹默认每个请求
+// 重新生成一次，等于每次请求都换一台机器——于是 /song/url 会间歇性回 20028
+// 「本次请求需要验证」，严重时直接下发 ssaCode 要人机验证，表现就是「这首歌突然放不了」。
+// 同一份身份用久了才像一台真机。首次启动生成一份落在数据目录，之后每次启动读同一份。
+const deviceFile = path.join(dataRoot.dir, 'kugou-device.json');
+
+const loadKugouDevice = () => {
+  try {
+    const saved = JSON.parse(fs.readFileSync(deviceFile, 'utf8'));
+    if (saved && saved.guid && saved.dev && saved.webgl) return saved;
+  } catch {
+    // 首次启动，或者文件被清掉了：往下生成
+  }
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  const dev = Array.from(crypto.randomBytes(10), (byte) => alphabet[byte % alphabet.length]).join('');
+  // 19 位数字，形如真机上报的 webgl 指纹
+  const webgl = `${crypto.randomInt(1, 10)}${Array.from(crypto.randomBytes(18), (byte) => byte % 10).join('')}`;
+  const device = { guid: crypto.randomUUID(), dev, mac: '02:00:00:00:00:00', webgl };
+  try {
+    fs.writeFileSync(deviceFile, JSON.stringify(device, null, 2));
+  } catch (error) {
+    log('device identity not persisted:', error.message);
+  }
+  return device;
+};
+
+const KUGOU_DEVICE = loadKugouDevice();
+process.env.KUGOU_API_GUID = KUGOU_DEVICE.guid;
+process.env.KUGOU_API_DEV = KUGOU_DEVICE.dev;
+process.env.KUGOU_API_MAC = KUGOU_DEVICE.mac;
+process.env.KUGOU_API_WEBGL = KUGOU_DEVICE.webgl;
+log('device identity:', KUGOU_DEVICE.guid.slice(0, 8), KUGOU_DEVICE.dev, KUGOU_DEVICE.webgl.slice(0, 6) + '…');
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -446,6 +495,207 @@ const CACHEABLE = [
 
 const cacheRuleFor = (pathname) => CACHEABLE.find(([pattern]) => pattern.test(pathname))?.[1] ?? 0;
 
+// ---------------------------------------------------------------- 每日 VIP 限流
+//
+// 前端每读一次账号都会查概念版会员：不是会员就领当天的一天 VIP，再「升级」。
+// 这本来只该一天一次，但 App 一天开十次就会问十次——酷狗对这类接口有频率风控，
+// 问多了轻则拒绝，重则整个账号进风控名单。这里按北京时间的自然日计数，
+// 一天最多放行两次（领取 + 升级），之后直接回一个成功空包，不再打上游。
+const VIP_CLAIM_PATHS = new Set(['/youth/day/vip', '/youth/day/vip/upgrade']);
+const VIP_CLAIM_LIMIT = 2;
+const vipClaimFile = path.join(DATA.root, 'kugou-vip-claim.json');
+
+const beijingDay = () => new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
+const readVipClaim = () => {
+  try {
+    const saved = JSON.parse(fs.readFileSync(vipClaimFile, 'utf8'));
+    if (saved && saved.day === beijingDay()) return saved;
+  } catch {
+    // 首次，或跨天了
+  }
+  return { day: beijingDay(), count: 0 };
+};
+
+const writeVipClaim = (state) => {
+  try {
+    fs.writeFileSync(vipClaimFile, JSON.stringify(state));
+  } catch (error) {
+    log('vip claim state not saved:', error.message);
+  }
+};
+
+/** 返回 true 表示已经拦下（今天额度用完），调用方直接结束。 */
+const limitDailyVipClaim = (req, res, pathname) => {
+  if (!KUGOU_IS_LITE || !VIP_CLAIM_PATHS.has(pathname)) return false;
+  if (!hasKugouSession(req.headers.cookie)) return false;
+
+  const state = readVipClaim();
+  if (state.count < VIP_CLAIM_LIMIT) {
+    state.count += 1;
+    writeVipClaim(state);
+    res.on('finish', () => log(`vip claim #${state.count}:`, pathname, res.statusCode));
+    return false;
+  }
+
+  const body = JSON.stringify({ status: 1, error_code: 0, data: [], note: 'already claimed today' });
+  res.writeHead(200, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'X-Folia-Vip': 'daily-limit',
+  });
+  res.end(body);
+  return true;
+};
+
+// ---------------------------------------------------------------- 概念版「免费听」取地址
+//
+// 标准版 /song/url 对付费曲目只回 60 秒试听（hash_offset + fail_process: pkg/buy）。
+// 概念版登录态下多一条路：/song/url/auth/merge 先换 auth 票据再取 /tracker/v5/url，
+// 非会员也能拿到完整标准音质。前端原有的解析逻辑不变——这里只是把一条更好的答案
+// 垫在 /song/url 前面：拿到完整音轨就返回，拿不到或超时原样走后面的老路。
+
+const LITE_AUDIO_TTL = 10 * 60 * 1000;
+const liteAudioCache = new Map();
+const liteAudioInflight = new Map();
+
+const asksForSongUrl = (pathname) => pathname === '/song/url';
+
+const hasKugouSession = (cookie) => {
+  const map = parseCookieHeader(cookie);
+  const token = map.get('token') || map.get('vip_token') || '';
+  const userid = map.get('userid') || map.get('kugouid') || '';
+  return Boolean(token && userid);
+};
+
+const firstPlayableUrl = (payload) => {
+  if (!payload || typeof payload !== 'object') return '';
+  if (Number(payload.errcode ?? payload.error_code ?? 0) !== 0) return '';
+  const raw = payload.url ?? payload.play_url ?? payload.data?.url;
+  const list = Array.isArray(raw) ? raw : [raw];
+  for (const item of list) {
+    const text = Array.isArray(item) ? item[0] : item;
+    if (typeof text === 'string' && /^https?:\/\//i.test(text.trim())) return text.trim();
+  }
+  return '';
+};
+
+const kugouUpstreamJson = (path, cookie, timeoutMs = 9000) => new Promise((resolve) => {
+  let settled = false;
+  const done = (value) => {
+    if (settled) return;
+    settled = true;
+    resolve(value);
+  };
+  const request = http.request(
+    { host: HOST, port: KUGOU_PORT, path, method: 'GET', headers: cookie ? { cookie } : {}, agent: API_AGENT },
+    (answer) => {
+      const chunks = [];
+      let size = 0;
+      answer.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > 512 * 1024) return;
+        chunks.push(chunk);
+      });
+      answer.on('end', () => {
+        try {
+          done(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        } catch {
+          done(null);
+        }
+      });
+      answer.on('error', () => done(null));
+    },
+  );
+  request.setTimeout(timeoutMs, () => {
+    request.destroy();
+    done(null);
+  });
+  request.on('error', () => done(null));
+  request.end();
+});
+
+/** 返回完整音轨地址；拿不到返回空串。同一 hash 的并发请求合并成一次上游调用。 */
+const resolveLiteAudio = async (hash, albumId, albumAudioId, cookie) => {
+  const cached = liteAudioCache.get(hash);
+  if (cached && cached.expires > Date.now()) return cached.url;
+
+  const inflight = liteAudioInflight.get(hash);
+  if (inflight) return inflight;
+
+  // 分两步而不是直接用 /song/url/auth/merge：那个聚合接口在换票据失败时会往下走一步
+  // 取 undefined.body，抛一个没被 catch 的 rejection。先确认票据拿到了，再取地址。
+  const task = (async () => {
+    const authQuery = new URLSearchParams({ hash });
+    if (albumAudioId) authQuery.set('album_audio_id', albumAudioId);
+    const authPayload = await kugouUpstreamJson(`/song/auth?${authQuery.toString()}`, cookie);
+    const auth = authPayload?.data?.auth;
+    const openTime = authPayload?.data?.open_time;
+    if (!auth || openTime === undefined || openTime === null) return '';
+
+    const urlQuery = new URLSearchParams({ hash, auth: String(auth), open_time: String(openTime) });
+    if (albumId) urlQuery.set('album_id', albumId);
+    if (albumAudioId) urlQuery.set('album_audio_id', albumAudioId);
+    const urlPayload = await kugouUpstreamJson(`/song/url/auth?${urlQuery.toString()}`, cookie);
+    const url = firstPlayableUrl(urlPayload);
+    if (url) {
+      liteAudioCache.set(hash, { url, expires: Date.now() + LITE_AUDIO_TTL });
+      if (liteAudioCache.size > 200) liteAudioCache.delete(liteAudioCache.keys().next().value);
+    }
+    return url;
+  })();
+
+  liteAudioInflight.set(hash, task);
+  try {
+    return await task;
+  } finally {
+    liteAudioInflight.delete(hash);
+  }
+};
+
+const tryLiteAuthAudio = async (req, res, targetPath) => {
+  let parsed;
+  try {
+    parsed = new URL(targetPath, 'http://127.0.0.1');
+  } catch {
+    return false;
+  }
+  if (!asksForSongUrl(parsed.pathname)) return false;
+
+  const hash = (parsed.searchParams.get('hash') || '').toLowerCase();
+  if (!hash) return false;
+  if (!hasKugouSession(req.headers.cookie)) return false;
+
+  const url = await resolveLiteAudio(
+    hash,
+    parsed.searchParams.get('album_id') || '',
+    parsed.searchParams.get('album_audio_id') || '',
+    req.headers.cookie,
+  );
+  if (!url) return false;
+
+  log('lite audio:', hash.slice(0, 10), url.slice(0, 48));
+  const body = JSON.stringify({
+    status: 1,
+    url: [url],
+    // 非会员只能拿标准音质；标成 128 前端才按 standard 处理，不会误当无损
+    quality: '128',
+    priv_status: 1,
+    is_free_part: 0,
+    lite_auth: 1,
+  });
+  if (!res.headersSent) {
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(body),
+      'X-Folia-Lite': 'auth',
+      'Cache-Control': 'no-store',
+    });
+  }
+  res.end(body);
+  return true;
+};
+
 // ---------------------------------------------------------------- 反向代理
 
 const proxyToKugou = async (req, res) => {
@@ -465,6 +715,13 @@ const proxyToKugou = async (req, res) => {
 
   mergeKugouCookies(req);
   const targetPath = req.url.slice('/api/kugou'.length) || '/';
+
+  // 每日 VIP：今天额度用完就直接回包，不再打上游
+  if (limitDailyVipClaim(req, res, new URL(targetPath, 'http://x').pathname)) return;
+
+  // 概念版：登录态下先试 auth 接口取完整音轨，拿不到再走原来的 /song/url
+  if (KUGOU_IS_LITE && req.method === 'GET' && (await tryLiteAuthAudio(req, res, targetPath))) return;
+
   const headers = { ...req.headers, host: `${HOST}:${KUGOU_PORT}` };
   delete headers.connection;
 
@@ -603,6 +860,7 @@ const STATUS_PAYLOAD = () => ({
   booting: PROVIDER.status === 'idle' || PROVIDER.status === 'starting',
   eager: ['kugou'],
   data: DATA,
+  platform: KUGOU_PLATFORM,
   providers: {
     kugou: {
       status: PROVIDER.status,
@@ -610,6 +868,7 @@ const STATUS_PAYLOAD = () => ({
       attempts: PROVIDER.attempts,
       error: PROVIDER.error,
       readyAt: PROVIDER.readyAt,
+      platform: KUGOU_PLATFORM,
     },
   },
 });

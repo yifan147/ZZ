@@ -2,7 +2,7 @@
 
 Folia 的 **iOS 自包含版**完整源码：前端、音源、内嵌 Node 网关、Xcode 壳工程、打包流水线，全部在这一个仓库里。
 
-没有服务器。App 启动时用内嵌的 Node（nodejs-mobile）在 `127.0.0.1:8765` 起一个网关，页面和接口同源，只跑酷狗一个音源。
+没有服务器。App 启动时用内嵌的 Node（nodejs-mobile）在 `127.0.0.1:8765` 起一个网关，页面和接口同源，只跑酷狗一个音源——走的是**概念版（lite）协议**：非会员登录后也能拿到完整标准音质，并每天自动领一次概念版 VIP。
 
 ## 目录
 
@@ -61,7 +61,11 @@ xcodebuild -project Folia.xcodeproj -scheme Folia -configuration Release \
 | 位置 | 做法 |
 |---|---|
 | 音源 | `FOLIA_BUNDLED_SOURCES=kugou`，另两家的 core 不进 bundle；网关只起一个 Node 子进程 |
+| 平台 | `FOLIA_KUGOU_PLATFORM=lite`（概念版协议），要退回标准版改成 `standard` |
 | 播放地址 | 页面 `<audio crossOrigin="anonymous">` 走同源 `/__audio?u=`，透传 Range、补 Referer、加 CORS |
+| 免费听 | 登录态下 `/song/url` 先换 auth 票据走 `/song/url/auth`，非会员也能拿完整标准音质；拿不到再回退原接口 |
+| 设备身份 | guid / dev / webgl 指纹首次生成后落盘复用，避免「每次请求换一台机器」触发的 20028 风控 |
+| 每日 VIP | 登录后前端自动领当天 VIP 并升级；网关按北京自然日限流，一天最多两次上游调用 |
 | 登录态 | 酷狗 cookie 合并：设备 cookie → 前端 cookie → 请求头补键，删掉 query 里的旧副本 |
 | 冷启动 | 网关懒启动，只有一个 provider 时无额外等待；WKWebView 轮询 `/__health` |
 | 闪退 | WebContent 进程终止自动重载；Node 侧只跑单服务，常驻约 69 MB |
@@ -69,7 +73,9 @@ xcodebuild -project Folia.xcodeproj -scheme Folia -configuration Release \
 
 ## 已知限制
 
-- 付费 / 版权受限曲目拿不到播放地址，平台侧限制，不是链路问题。登录会员后权益内曲目正常。
+- 概念版的「免费听」给的是 **128 kbps 标准音质**；320 / 无损仍是会员权益，非会员拿不到。
+- 未登录只有 60 秒试听，要完整曲目必须登录概念版账号（概念版与标准版的 token 不通用，需重新登录）。
+- 自动领 VIP 依赖概念版的活动接口，属于平台营销策略，接口或规则随时可能变；一天只领一次，别频繁调。
 - 数字专辑、地区限制曲目，任何客户端都拿不到。
 - 未签名 IPA，需自签（AltStore / TrollStore / Sideloadly）。
 

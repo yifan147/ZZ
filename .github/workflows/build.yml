@@ -222,9 +222,21 @@ jobs:
           BUNDLE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" ios/build/Build/Products/*/Folia.app/Info.plist 2>/dev/null || echo "com.yifan147.folia")
           MINSDK=$(/usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" ios/build/Build/Products/*/Folia.app/Info.plist 2>/dev/null || echo "16.0")
           cat > /tmp/notes.md <<'NOTES'
-          ## Folia iOS 自包含版 · 酷狗单音源
+          ## Folia iOS 自包含版 · 酷狗概念版
 
           这个包里没有任何需要你自己部署的东西：Node 运行时（nodejs-mobile）和酷狗 API 全部打包在 App 内，启动时在本机 8765 端口起一个网关，页面和接口同源。
+
+          ### 这一版换了概念版协议
+
+          - 音源走酷狗**概念版**（appid 3116）：登录后，非会员也能拿到**完整的标准音质**，不再是 60 秒试听
+          - **每天自动领一天概念版 VIP**：打开 App 读账号时自动判断，非会员就领当天的一天 VIP 并升级；网关按自然日限流，一天最多两次上游调用
+          - 设备身份（guid / dev / webgl 指纹）首次生成后落盘复用，不再是「每次请求换一台机器」——之前偶发的 `20028 本次请求需要验证` 与「这首歌突然放不了」就是它
+
+          ### 注意
+
+          - **概念版与标准版的登录 token 不通用**，覆盖安装后需要重新登录一次
+          - 概念版免费听给的是 128 kbps；320 / 无损仍是会员权益
+          - 自动领 VIP 依赖概念版的活动接口，属于平台营销策略，随时可能变
 
           ### 安装
 
