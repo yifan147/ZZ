@@ -189,6 +189,13 @@ jobs:
           APP=$(find ios/build/Build/Products -name "Folia.app" -type d | head -1)
           echo "App: $APP"
           [ -n "$APP" ] || { echo "::error::Folia.app not found"; exit 1; }
+          # 版本号跟 tag 走：Info.plist 里写死的值到这里统一覆盖，免得包里的版本和发布页对不上。
+          TAG="${{ github.event.inputs.release_tag }}"
+          VER="${TAG#v}"
+          [ -n "$VER" ] || VER="2.0.${{ github.run_number }}"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VER" "$APP/Info.plist" || true
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VER" "$APP/Info.plist" || true
+          echo "app version: $VER"
           rm -rf out && mkdir -p out/Payload
           cp -R "$APP" out/Payload/
           cd out && zip -qry ../Folia-unsigned.ipa Payload && cd ..

@@ -7,6 +7,12 @@ import { useAudioSettingsStore } from '../../../../stores/useAudioSettingsStore'
 import { usePlayerChromeSettingsStore } from '../../../../stores/usePlayerChromeSettingsStore';
 import { selectPonderSettingsSnapshot, usePonderStore } from '../../../../stores/usePonderStore';
 import { useSettingsModalStore } from '../../../../stores/useSettingsModalStore';
+import {
+    applyScreenOrientationLock,
+    hasScreenOrientationBridge,
+    readScreenOrientationLock,
+    type ScreenOrientationLock,
+} from '../../../../services/platform/screenOrientation';
 import { Button, Group, Reveal, Row, Segmented, Select, Toggle, option, type SettingsGroupDef, type SettingsOptionDef } from '../kit';
 import { FoundUpdateRow } from './FoundUpdateRow';
 import { ChinaDrivesRow } from './ChinaDrivesRow';
@@ -21,6 +27,12 @@ const LANGUAGE: SettingsGroupDef = { id: 'languageSettings', titleKey: 'options.
 const LAUNCH: SettingsGroupDef = { id: 'labWindowAndTools', titleKey: 'options.settingsHeadingLaunch' };
 const UPDATE: SettingsGroupDef = { id: 'updateCheck', titleKey: 'options.updateCheck', electronOnly: true };
 const PONDER: SettingsGroupDef = { id: 'ponderHints', titleKey: 'options.ponderHints' };
+// 只有 iOS 壳能锁方向：这一组在桌面端与浏览器里不出现，设置搜索也搜不到。
+const SCREEN: SettingsGroupDef = {
+    id: 'screenOrientation',
+    titleKey: 'options.screenOrientationGroup',
+    available: hasScreenOrientationBridge,
+};
 
 const O = {
     language: option(LANGUAGE, 'appLanguage', 'options.appLanguage'),
@@ -30,6 +42,7 @@ const O = {
     updateCheck: option(UPDATE, 'enableUpdateCheck', 'options.enableUpdateCheck'),
     autoUpdate: option(UPDATE, 'enableAutoUpdate', 'options.enableAutoUpdate'),
     updateChannel: option(UPDATE, 'updateChannel', 'options.updateChannel'),
+    screenOrientation: option(SCREEN, 'screenOrientation', 'options.screenOrientation', { available: hasScreenOrientationBridge }),
     ponderHints: option(PONDER, 'ponderHintVisibility', 'options.ponderHints'),
     ponderTouchButton: option(PONDER, 'ponderTouchButton', 'options.ponderTouchButton'),
 };
@@ -49,6 +62,11 @@ const GeneralPage: React.FC = () => {
     const titlebarButtons = usePlayerChromeSettingsStore(state => state.alwaysShowMainWindowTitlebar);
     const setTitlebarButtons = usePlayerChromeSettingsStore(state => state.handleToggleAlwaysShowMainWindowTitlebar);
     const ponder = usePonderStore(useShallow(selectPonderSettingsSnapshot));
+    const [orientationLock, setOrientationLock] = React.useState<ScreenOrientationLock>(() => readScreenOrientationLock());
+    const onOrientationChange = React.useCallback((next: ScreenOrientationLock) => {
+        setOrientationLock(next);
+        applyScreenOrientationLock(next);
+    }, []);
 
     const resolvedLanguage = i18n.resolvedLanguage;
     const resolvedLanguageLabel = resolvedLanguage === 'zh-TW'
@@ -153,6 +171,20 @@ const GeneralPage: React.FC = () => {
                     </Row>
                 </Group>
             )}
+
+            <Group def={SCREEN}>
+                <Row option={O.screenOrientation} hint={t('options.screenOrientationDesc')}>
+                    <Segmented<ScreenOrientationLock>
+                        value={orientationLock}
+                        options={[
+                            { value: 'system', label: t('options.screenOrientationSystem') },
+                            { value: 'portrait', label: t('options.screenOrientationPortrait') },
+                            { value: 'landscape', label: t('options.screenOrientationLandscape') },
+                        ]}
+                        onChange={onOrientationChange}
+                    />
+                </Row>
+            </Group>
 
             <Group def={PONDER}>
                 <Row option={O.ponderHints} hint={t('options.ponderHintsDesc')}>

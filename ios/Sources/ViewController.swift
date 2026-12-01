@@ -9,6 +9,12 @@ final class ViewController: UIViewController {
     /// WebContent 进程被回收后的自愈计数：一分钟内超过三次就认为是真问题，不再无限重载。
     private var recoveryCount = 0
     private var lastRecovery = Date.distantPast
+    /// 屏幕方向锁：设置里选的「跟随系统 / 竖屏 / 横屏」。原生端记住它，启动时立刻生效，
+    /// 页面还没加载完就是对的方向，不会先横着闪一下再转。
+    private static let orientationLockKey = "folia.orientationLock"
+    private var orientationMask: UIInterfaceOrientationMask = .allButUpsideDown
+    /// 消息处理器是被 WKUserContentController 强引用的：用弱引用包一层，别把 ViewController 留住。
+    private var orientationHandler: WeakScriptMessageHandler?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -49,6 +55,11 @@ final class ViewController: UIViewController {
           } catch (e) {}
         })();
         """#
+        orientationMask = Self.orientationMask(for: UserDefaults.standard.string(forKey: Self.orientationLockKey))
+        let handler = WeakScriptMessageHandler(self)
+        orientationHandler = handler
+        config.userContentController.add(handler, name: "orientationLock")
+
         config.userContentController.addUserScript(
             WKUserScript(
                 source: bootScript,
@@ -75,6 +86,52 @@ final class ViewController: UIViewController {
 
     override var prefersStatusBarHidden: Bool { true }
     override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .bottom }
+
+    /// 系统问这个控制器能转到哪：返回设置里锁的那个方向，转动机身就不再跟着转。
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { orientationMask }
+    override var shouldAutorotate: Bool { true }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // 上屏之后再请求一次：viewDidLoad 时还没有 windowScene，横竖切换会被丢掉。
+        requestGeometry(orientationMask)
+    }
+
+    deinit {
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "orientationLock")
+    }
+
+    private static func orientationMask(for raw: String?) -> UIInterfaceOrientationMask {
+        switch raw {
+        case "portrait": return .portrait
+        case "landscape": return .landscape
+        default: return .allButUpsideDown
+        }
+    }
+
+    /// 设置里换了方向：记住它，并且让系统马上转过去。
+    private func applyOrientation(_ raw: String) {
+        let next = Self.orientationMask(for: raw)
+        orientationMask = next
+        UserDefaults.standard.set(raw, forKey: Self.orientationLockKey)
+        if #available(iOS 16.0, *) {
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+        }
+        requestGeometry(next)
+    }
+
+    private func requestGeometry(_ mask: UIInterfaceOrientationMask) {
+        if #available(iOS 16.0, *) {
+            guard let scene = view.window?.windowScene else { return }
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in
+                NodeRunner.appendNote("orientation \(mask.rawValue) refused: \(error.localizedDescription)")
+            }
+        } else {
+            let value: UIInterfaceOrientation = mask == .portrait ? .portrait : .landscapeRight
+            UIDevice.current.setValue(value.rawValue, forKey: "orientation")
+            UIViewController.attemptRotationToDeviceOrientation()
+        }
+    }
 
     private func poll() {
         guard let url = URL(string: "http://127.0.0.1:\(NodeRunner.port)/__health") else { return }
@@ -187,5 +244,26 @@ extension ViewController: WKNavigationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             self?.poll()
         }
+    }
+}
+
+
+/// 弱引用包装：WKUserContentController 强持有处理器，直接把 ViewController 交给它会形成循环。
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+
+    init(_ target: WKScriptMessageHandler) {
+        self.target = target
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+extension ViewController: WKScriptMessageHandler {
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "orientationLock", let raw = message.body as? String else { return }
+        applyOrientation(raw)
     }
 }
