@@ -22,11 +22,6 @@ on:
         description: 'Release tag (empty = v1.0.<run_number>)'
         default: ''
         required: false
-  push:
-    branches: [main]
-    paths-ignore:
-      - '**.md'
-      - 'dist/**'
 
 jobs:
   build:
