@@ -26,3 +26,6 @@ ios/Runtime/node/server.js
 .idea/
 .vscode/
 *.log
+
+# Vercel serverless 函数编译输出（build:vercel-api 生成）
+app/api/
