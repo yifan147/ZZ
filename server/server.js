@@ -915,7 +915,7 @@ const claimDailyVip = async (cookie) => {
  * 播放前保证今天有 VIP。一天只走一次流程，成不成都记账——失败了重试大概率还是失败，
  * 只会把账号问进风控。前端那条 /youth/day/vip 走同一本账，谁先到算谁领过。
  */
-const ensureDailyVip = async (cookie) => {
+const ensureDailyVip = async (cookie, waitFully = false) => {
   if (!KUGOU_IS_LITE) return;
   if (!hasKugouSession(cookie)) return;
   if (vipSlotClaimed(cookie, 'claim')) return;
@@ -926,15 +926,16 @@ const ensureDailyVip = async (cookie) => {
 
   // 领取要串三次上游（查会员 → 领 → 升级），慢网下三五秒。第一首歌不能为它干等：
   // 超过这个时间就先放行，让这首歌按现有权益播，领取在后台跑完再清缓存，下一首生效。
+  // 用户主动问「今天签没签」时（/__signday）要等到底，不然答案还没写进账本就回了。
   const SETTLE_MS = 2500;
-  const settleWithin = (promise) => Promise.race([
+  const settle = (promise) => (waitFully ? promise : Promise.race([
     promise,
     new Promise((resolve) => setTimeout(resolve, SETTLE_MS).unref?.()),
-  ]);
+  ]));
 
   const running = vipClaims.get(account);
   if (running) {
-    await settleWithin(running);
+    await settle(running);
     return;
   }
 
@@ -955,7 +956,50 @@ const ensureDailyVip = async (cookie) => {
     .finally(() => vipClaims.delete(account));
 
   vipClaims.set(account, task);
-  await settleWithin(task);
+  await settle(task);
+};
+
+/**
+ * 前端打开 App 时问一句「今天签了没」。等流程真正走完再答，界面才好说
+ * 「今日已签到」还是「签到成功，获得 1 天 VIP」。userid 由页面带上：浏览器侧的
+ * cookie 不一定在，账本按 userid 记，有它就够判断。
+ */
+const answerDailySign = async (req, res, target) => {
+  const account = target.searchParams.get('userid') || vipAccountOf(req.headers.cookie);
+  const claimed = () => Boolean(account) && readVipLedger().accounts[account]?.claim === beijingDay();
+
+  let action = 'unknown';
+  if (!KUGOU_IS_LITE) {
+    action = 'unsupported';
+  } else if (!account) {
+    action = 'signed-out';
+  } else if (claimed()) {
+    action = 'already-signed';
+  } else if (hasKugouSession(req.headers.cookie)) {
+    await ensureDailyVip(req.headers.cookie, true);
+    action = claimed() ? 'signed' : 'failed';
+  } else {
+    // 没有 cookie：可能是网关刚在别的请求里签着，等它落地再答。
+    const running = vipClaims.get(account);
+    if (running) await running.catch(() => {});
+    action = claimed() ? 'signed' : 'failed';
+  }
+
+  if (action === 'signed' && vipLastOutcome && vipLastOutcome.account === String(account).slice(0, 8)
+    && !['signed', 'upgraded'].includes(vipLastOutcome.action)) {
+    // 这次不是新签的，只是账本里已经有今天的记录
+    action = 'already-signed';
+  }
+
+  const body = JSON.stringify({ status: 1, signed: claimed(), action, day: beijingDay() });
+  if (!res.headersSent) {
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(body),
+      'Cache-Control': 'no-store',
+    });
+  }
+  res.end(body);
 };
 
 const tryLiteAuthAudio = async (req, res, targetPath) => {
@@ -1031,7 +1075,14 @@ const proxyToKugou = async (req, res) => {
 
   mergeKugouCookies(req);
   const targetPath = req.url.slice('/api/kugou'.length) || '/';
-  const pathname = new URL(targetPath, 'http://x').pathname;
+  const targetUrl = new URL(targetPath, 'http://x');
+  const pathname = targetUrl.pathname;
+
+  // 打开 App 时问一句「今天签了没」：这是唯一会等签到跑完再答的入口
+  if (pathname === '/__signday') {
+    await answerDailySign(req, res, targetUrl);
+    return;
+  }
 
   // 每日 VIP：今天额度用完就直接回包，不再打上游
   if (limitDailyVipClaim(req, res, pathname)) return;

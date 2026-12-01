@@ -16,6 +16,7 @@ import {
 } from '../providerAccountCache';
 import type { ProviderAccountSnapshot } from '../providerAccountCache';
 import { answeredWithin } from './answeredWithin';
+import { checkKugouDailySign } from './dailySign';
 import { errorMessage } from '../../../utils/errorText';
 
 // src/services/onlineMusic/account/accountRead.ts
@@ -271,7 +272,12 @@ export const createAccountReads = <R>(deps: AccountReadsDeps<R>) => {
         if (reads.generation !== generation) return 'unknown';
         reads.whoUnknownAt = null;
         reads.whoUnknownTimes = 0;
-        if (user) return user;
+        if (user) {
+            // 打开 App 就把今天的酷狗签到说清楚：「今日已签到」或「签到成功」。签到本身
+            // 已由网关在登录态第一次被问到时做完，这里只是把结果说出来。
+            void checkKugouDailySign(provider.id, user.id);
+            return user;
+        }
         // The platform names nobody, or refuses the sign-in: the account leaves.
         await drop(provider.id, reads, had ? 'auth-required' : undefined, () => provider.auth?.signInRanOut?.());
         console.log(`[Account] ${said}: ${had ? 'the sign-in is no longer valid, the account left' : 'nobody is signed in'}`);
