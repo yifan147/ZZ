@@ -831,24 +831,35 @@ const resolveLiteAudio = async (hash, albumId, albumAudioId, cookie, quality) =>
   // 分两步而不是直接用 /song/url/auth/merge：那个聚合接口在换票据失败时会往下走一步
   // 取 undefined.body，抛一个没被 catch 的 rejection。先确认票据拿到了，再取地址。
   const task = (async () => {
-    const authQuery = new URLSearchParams({ hash });
-    if (albumAudioId) authQuery.set('album_audio_id', albumAudioId);
-    const authPayload = await kugouUpstreamJson(`/song/auth?${authQuery.toString()}`, cookie, 6000);
-    const auth = authPayload?.data?.auth;
-    const openTime = authPayload?.data?.open_time;
-    if (!auth || openTime === undefined || openTime === null) return null;
+    // 带上 album / album_audio_id 更准，但搜索结果的这两个 id 不保证属于这个 hash：
+    // 不匹配时 /song/auth 直接给空，整首歌就「未返回音频」了。带 id 失败再用纯 hash 问一次，
+    // 这是「有的歌能放、有的歌不能」最常见的来源。
+    const askAuth = async (withAlbum) => {
+      const authQuery = new URLSearchParams({ hash });
+      if (withAlbum && albumAudioId) authQuery.set('album_audio_id', albumAudioId);
+      const authPayload = await kugouUpstreamJson(`/song/auth?${authQuery.toString()}`, cookie, 6000);
+      const auth = authPayload?.data?.auth;
+      const openTime = authPayload?.data?.open_time;
+      if (!auth || openTime === undefined || openTime === null) return null;
 
-    const urlQuery = new URLSearchParams({
-      hash,
-      auth: String(auth),
-      open_time: String(openTime),
-      // 关键：不传就是 128，领了 VIP 也只能听标准音质
-      quality,
-    });
-    if (albumId) urlQuery.set('album_id', albumId);
-    if (albumAudioId) urlQuery.set('album_audio_id', albumAudioId);
-    const urlPayload = await kugouUpstreamJson(`/song/url/auth?${urlQuery.toString()}`, cookie, 6000);
-    const answer = liteAudioAnswer(urlPayload, quality);
+      const urlQuery = new URLSearchParams({
+        hash,
+        auth: String(auth),
+        open_time: String(openTime),
+        // 关键：不传就是 128，领了 VIP 也只能听标准音质
+        quality,
+      });
+      if (withAlbum && albumId) urlQuery.set('album_id', albumId);
+      if (withAlbum && albumAudioId) urlQuery.set('album_audio_id', albumAudioId);
+      const urlPayload = await kugouUpstreamJson(`/song/url/auth?${urlQuery.toString()}`, cookie, 6000);
+      return liteAudioAnswer(urlPayload, quality);
+    };
+
+    let answer = await askAuth(true);
+    if (!answer && albumAudioId) {
+      answer = await askAuth(false);
+      if (answer) log('lite audio: hash-only retry worked', hash.slice(0, 10));
+    }
     if (answer) {
       liteAudioCache.set(key, { answer, expires: Date.now() + LITE_AUDIO_TTL });
       if (liteAudioCache.size > 200) liteAudioCache.delete(liteAudioCache.keys().next().value);

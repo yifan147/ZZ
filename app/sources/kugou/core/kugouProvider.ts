@@ -864,10 +864,18 @@ export const createKugouSource = (env: KugouSourceTexts, transport: KugouTranspo
     // 概念版的一天 VIP 只在「读账号」时领一次，App 跨过午夜一直开着就再也领不到：
     // 第二天所有歌曲又退回 128。这里记下最近一次检查的是哪一天，播放前补一次，
     // 同一天内不重复打接口（网关那边一天也只放两次，多问只会拿到空包）。
+    //
+    // 失败不能记成「今天办过了」：旧代码一进函数就把当天写上，领失败之后这一整天
+    // 再没人补领，付费歌只能放 60 秒或者干脆没声。失败改成隔五分钟再试。
     let youthVipClaimDay = '';
+    let youthVipRetryAfter = 0;
+    const YOUTH_VIP_RETRY_MS = 5 * 60 * 1000;
+    const holdYouthVipRetry = () => { youthVipRetryAfter = Date.now() + YOUTH_VIP_RETRY_MS; };
 
     const ensureKugouYouthVip = async (userId?: string): Promise<boolean> => {
-        youthVipClaimDay = getKugouReceiveDay();
+        const day = getKugouReceiveDay();
+        if (youthVipClaimDay === day) return false;
+        if (youthVipRetryAfter > Date.now()) return false;
         try {
             const token = transport.sessionToken();
             const params = {
@@ -880,6 +888,7 @@ export const createKugouSource = (env: KugouSourceTexts, transport: KugouTranspo
 
             if (errCode !== 0 || !unionData || typeof unionData !== 'object') {
                 console.warn('[KugouProvider] youth-union-vip:api-error', { errCode });
+                holdYouthVipRetry();
                 return false;
             }
 
@@ -896,6 +905,7 @@ export const createKugouSource = (env: KugouSourceTexts, transport: KugouTranspo
                         errCode: valueOf(claimResponse, 'errcode', 'error_code')
                             ?? valueOf(dataOf(claimResponse), 'errcode', 'error_code'),
                     });
+                    holdYouthVipRetry();
                     return false;
                 }
 
@@ -906,14 +916,20 @@ export const createKugouSource = (env: KugouSourceTexts, transport: KugouTranspo
                         errCode: valueOf(upgradeResponse, 'errcode', 'error_code')
                             ?? valueOf(dataOf(upgradeResponse), 'errcode', 'error_code'),
                     });
+                    // 签到本身已经到手，只是没换成概念版权益：今天不必再走一遍领取，
+                    // 网关取址前会自己补升级，这里等下一首即可。
+                    youthVipClaimDay = day;
                     return false;
                 }
+                youthVipClaimDay = day;
                 return true;
             }
             console.info('[KugouProvider] youth-union-vip:already-vip, skipping youth_day_vip');
+            youthVipClaimDay = day;
         } catch (error) {
             // Runs while the account is read after a sign-in: the error is logged whole.
             console.warn('[KugouProvider] youth-vip-check:failed', error);
+            holdYouthVipRetry();
         }
         return false;
     };
@@ -1608,18 +1624,32 @@ export const createKugouSource = (env: KugouSourceTexts, transport: KugouTranspo
                     if (!userId && transport.runtime === 'web') return null;
                     try {
                         const response = await requestKugou('user_detail', { userid: userId || undefined });
+                        const detail: unknown = dataOf(response);
+                        const profile: unknown = valueOf(detail, 'user_info', 'userinfo', 'profile') ?? detail;
+                        const profileId = idText(valueOf(profile, 'userid', 'user_id', 'id', 'uid'));
+                        // 昵称不是登录判据。酷狗在风控或命中缓存时可能只回 userid（昵称为空），
+                        // 旧代码要求 id 和昵称都非空，缺一个就把账号当成没人登录清掉——
+                        // 之后这一整个会话的付费歌都变成「未返回音频」，重开 App 才好。
+                        //
+                        // 只有酷狗明确说登录态没了（20018 / 20017）才算登出；空包、20028 风控、
+                        // 502 都是「这次没读到」，抛出去让上层保留账号、标一次失败。
+                        if (!profileId) {
+                            const errCode = Number(valueOf(response, 'errcode', 'error_code') ?? valueOf(detail, 'errcode', 'error_code') ?? 0);
+                            if (errCode === 20018 || errCode === 20017) return null;
+                            throw Object.assign(new Error(`user detail gave no profile (${errCode || 'empty'})`), {
+                                kugouErrorCode: errCode || undefined,
+                            });
+                        }
                         let user = normalizeUser(response);
-                        if (user.id && user.nickname) {
-                            try {
-                                const claimedYouthVip = await ensureKugouYouthVip(user.id);
-                                const vipResponse = await requestKugou('user_vip_detail', { userid: user.id });
-                                user = { ...user, vipType: normalizeKugouVipType(vipResponse) };
-                                if (claimedYouthVip && user.vipType === 0) {
-                                    user = { ...user, vipType: 1 };
-                                }
-                            } catch (error) {
-                                console.warn('[KugouProvider] login-status:vip-error', error);
+                        try {
+                            const claimedYouthVip = await ensureKugouYouthVip(user.id);
+                            const vipResponse = await requestKugou('user_vip_detail', { userid: user.id });
+                            user = { ...user, vipType: normalizeKugouVipType(vipResponse) };
+                            if (claimedYouthVip && user.vipType === 0) {
+                                user = { ...user, vipType: 1 };
                             }
+                        } catch (error) {
+                            console.warn('[KugouProvider] login-status:vip-error', error);
                         }
                         const responseKeys = Object.keys(dataOf(response) || {});
                         console.info('[KugouProvider] login-status:profile', {
@@ -1629,7 +1659,7 @@ export const createKugouSource = (env: KugouSourceTexts, transport: KugouTranspo
                             hasNickname: Boolean(user.nickname),
                             hasAvatar: Boolean(user.avatarUrl),
                         });
-                        return user.id && user.nickname ? user : null;
+                        return user;
                     } catch (error) {
                         console.warn('[KugouProvider] login-status:error', error);
                         throw error;
