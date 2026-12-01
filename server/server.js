@@ -530,6 +530,12 @@ const limitDailyVipClaim = (req, res, pathname) => {
   if (!KUGOU_IS_LITE || !VIP_CLAIM_PATHS.has(pathname)) return false;
   if (!hasKugouSession(req.headers.cookie)) return false;
 
+  // 领到当天 VIP 以后，账号的可取音质上限变了：把按 hash 缓存的旧地址清掉，
+  // 否则刚领完的那十分钟里还是按非会员的 128 播。
+  res.on('finish', () => {
+    if (res.statusCode === 200) liteAudioCache.clear();
+  });
+
   const state = readVipClaim();
   if (state.count < VIP_CLAIM_LIMIT) {
     state.count += 1;
@@ -548,16 +554,32 @@ const limitDailyVipClaim = (req, res, pathname) => {
   return true;
 };
 
-// ---------------------------------------------------------------- 概念版「免费听」取地址
+// ---------------------------------------------------------------- 概念版取地址
 //
 // 标准版 /song/url 对付费曲目只回 60 秒试听（hash_offset + fail_process: pkg/buy）。
-// 概念版登录态下多一条路：/song/url/auth/merge 先换 auth 票据再取 /tracker/v5/url，
-// 非会员也能拿到完整标准音质。前端原有的解析逻辑不变——这里只是把一条更好的答案
-// 垫在 /song/url 前面：拿到完整音轨就返回，拿不到或超时原样走后面的老路。
+// 概念版登录态下多一条路：/song/auth 换票据，再 /song/url/auth 取 /tracker/v5/url。
+// 这条路的权限跟着账号走：
+//   · 领了当天「青年一日 VIP」的账号 → 320 / flac / hires 都能出；
+//   · 没领或权益过期 → 至少还能出完整 128，而不是试听。
+// 所以这里必须把前端要的 quality 原样透传，并且把上游真正给出的音质如实带回去；
+// 早先写死 128 会让每天领到的 VIP 白领——前端按 standard 处理，320/无损永远用不上。
 
 const LITE_AUDIO_TTL = 10 * 60 * 1000;
 const liteAudioCache = new Map();
 const liteAudioInflight = new Map();
+
+// 酷狗的音质代号与播放页排序；'high' 是 Hi-Res，比 flac 更高一档。
+// 前端 qualityValue 只发 '128' / '320' / 'flac' / 'high' 四种，其余别名留给别处误传时兜底。
+const LITE_QUALITY_RANK = { '128': 0, '320': 1, flac: 2, high: 3 };
+const LITE_QUALITY_ALIAS = {
+    '128': '128', standard: '128',
+    '320': '320', ultra: '320',
+    flac: 'flac', lossless: 'flac',
+    high: 'high', hires: 'high', hi: 'high',
+};
+
+/** 前端传什么就理解成酷狗的代号；不认识的按标准音质处理。 */
+const liteQualityOf = (raw) => LITE_QUALITY_ALIAS[String(raw || '').toLowerCase()] || '128';
 
 const asksForSongUrl = (pathname) => pathname === '/song/url';
 
@@ -578,6 +600,49 @@ const firstPlayableUrl = (payload) => {
     if (typeof text === 'string' && /^https?:\/\//i.test(text.trim())) return text.trim();
   }
   return '';
+};
+
+/**
+ * 上游 /tracker/v5/url 真正给的是哪一档。
+ *
+ * 有的版本直接带 quality（'128' / '320' / 'flac' / 'high'），有的只给 bitrate 和 extName。
+ * 前端靠这几个字段决定「这是标准音质还是无损」，猜错就会把 128 当 flac 播、或者把 flac 降级重取。
+ * 判不出来就退回请求时那一档——至少不会凭空拔高。
+ */
+const liteAudioQualityOf = (payload, requested) => {
+  const explicit = String(payload?.quality ?? payload?.data?.quality ?? '').toLowerCase();
+  if (explicit in LITE_QUALITY_RANK) return explicit;
+
+  let bitrate = Number(payload?.bitrate ?? payload?.bitRate ?? payload?.data?.bitrate ?? 0);
+  if (!Number.isFinite(bitrate) || bitrate <= 0) return requested;
+  if (bitrate < 1000) bitrate *= 1000; // 有的回 kbps
+  const ext = String(payload?.extName ?? payload?.extname ?? payload?.data?.extName ?? '').toLowerCase();
+  const kbps = bitrate / 1000;
+
+  // 有损容器永远不会是无损，无论码率数字多好看
+  if (['ogg', 'mp3', 'aac', 'm4a', 'wma'].includes(ext)) return kbps <= 200 ? '128' : '320';
+  if (kbps <= 200) return '128';
+  if (kbps <= 500) return '320';
+  return kbps > 1500 ? 'high' : 'flac';
+};
+
+/** 中间层要回给前端的音频应答：地址 + 上游真实音质 + 能让人自己算码率的数字。 */
+const liteAudioAnswer = (payload, requested) => {
+  const url = firstPlayableUrl(payload);
+  if (!url) return null;
+  const source = payload?.data && typeof payload.data === 'object' ? payload.data : payload;
+  const quality = liteAudioQualityOf(source, requested);
+  const fileSize = Number(source?.fileSize ?? source?.file_size ?? 0);
+  const timeLength = Number(source?.timeLength ?? source?.time_length ?? 0);
+  const bitrate = Number(source?.bitrate ?? source?.bitRate ?? 0);
+  return {
+    url,
+    quality,
+    ...(fileSize > 0 ? { fileSize } : {}),
+    ...(timeLength > 0 ? { timeLength } : {}),
+    ...(bitrate > 0 ? { bitrate } : {}),
+    ...(source?.extName || source?.extname ? { extName: source.extName || source.extname } : {}),
+  };
 };
 
 const kugouUpstreamJson = (path, cookie, timeoutMs = 9000) => new Promise((resolve) => {
@@ -615,10 +680,16 @@ const kugouUpstreamJson = (path, cookie, timeoutMs = 9000) => new Promise((resol
   request.end();
 });
 
-/** 返回完整音轨地址；拿不到返回空串。同一 hash 的并发请求合并成一次上游调用。 */
-const resolveLiteAudio = async (hash, albumId, albumAudioId, cookie) => {
+/**
+ * 取这个账号在这首歌上能拿到的音轨；拿不到返回 null。同一 hash 的并发请求合并成一次上游调用。
+ *
+ * 缓存只按 hash 存、不按音质存：同一个账号在同一时刻能拿到的上限是固定的，
+ * 前端按 flac→320→128 逐档降级时，后两次直接命中第一档的结果，不用再打三次上游。
+ * 代价是「刚领完 VIP」的十分钟内还会听到旧音质，所以领取成功会清掉这份缓存。
+ */
+const resolveLiteAudio = async (hash, albumId, albumAudioId, cookie, quality) => {
   const cached = liteAudioCache.get(hash);
-  if (cached && cached.expires > Date.now()) return cached.url;
+  if (cached && cached.expires > Date.now()) return cached.answer;
 
   const inflight = liteAudioInflight.get(hash);
   if (inflight) return inflight;
@@ -628,21 +699,27 @@ const resolveLiteAudio = async (hash, albumId, albumAudioId, cookie) => {
   const task = (async () => {
     const authQuery = new URLSearchParams({ hash });
     if (albumAudioId) authQuery.set('album_audio_id', albumAudioId);
-    const authPayload = await kugouUpstreamJson(`/song/auth?${authQuery.toString()}`, cookie);
+    const authPayload = await kugouUpstreamJson(`/song/auth?${authQuery.toString()}`, cookie, 6000);
     const auth = authPayload?.data?.auth;
     const openTime = authPayload?.data?.open_time;
-    if (!auth || openTime === undefined || openTime === null) return '';
+    if (!auth || openTime === undefined || openTime === null) return null;
 
-    const urlQuery = new URLSearchParams({ hash, auth: String(auth), open_time: String(openTime) });
+    const urlQuery = new URLSearchParams({
+      hash,
+      auth: String(auth),
+      open_time: String(openTime),
+      // 关键：不传就是 128，领了 VIP 也只能听标准音质
+      quality,
+    });
     if (albumId) urlQuery.set('album_id', albumId);
     if (albumAudioId) urlQuery.set('album_audio_id', albumAudioId);
-    const urlPayload = await kugouUpstreamJson(`/song/url/auth?${urlQuery.toString()}`, cookie);
-    const url = firstPlayableUrl(urlPayload);
-    if (url) {
-      liteAudioCache.set(hash, { url, expires: Date.now() + LITE_AUDIO_TTL });
+    const urlPayload = await kugouUpstreamJson(`/song/url/auth?${urlQuery.toString()}`, cookie, 6000);
+    const answer = liteAudioAnswer(urlPayload, quality);
+    if (answer) {
+      liteAudioCache.set(hash, { answer, expires: Date.now() + LITE_AUDIO_TTL });
       if (liteAudioCache.size > 200) liteAudioCache.delete(liteAudioCache.keys().next().value);
     }
-    return url;
+    return answer;
   })();
 
   liteAudioInflight.set(hash, task);
@@ -666,20 +743,28 @@ const tryLiteAuthAudio = async (req, res, targetPath) => {
   if (!hash) return false;
   if (!hasKugouSession(req.headers.cookie)) return false;
 
-  const url = await resolveLiteAudio(
+  const quality = liteQualityOf(parsed.searchParams.get('quality'));
+  const answer = await resolveLiteAudio(
     hash,
     parsed.searchParams.get('album_id') || '',
     parsed.searchParams.get('album_audio_id') || '',
     req.headers.cookie,
+    quality,
   );
-  if (!url) return false;
+  if (!answer) return false;
 
-  log('lite audio:', hash.slice(0, 10), url.slice(0, 48));
+  // 账号权限不够时上游会自己降到 128：如实标回去，前端才不会把标准音质当无损播
+  const actual = answer.quality || quality;
+  log('lite audio:', hash.slice(0, 10), `q=${actual}`, answer.url.slice(0, 44));
   const body = JSON.stringify({
     status: 1,
-    url: [url],
-    // 非会员只能拿标准音质；标成 128 前端才按 standard 处理，不会误当无损
-    quality: '128',
+    url: [answer.url],
+    quality: actual,
+    // 让前端的 actualKugouQuality 也能自己算：上游有这些数字时一起带上
+    ...(answer.fileSize ? { fileSize: answer.fileSize } : {}),
+    ...(answer.timeLength ? { timeLength: answer.timeLength } : {}),
+    ...(answer.bitrate ? { bitrate: answer.bitrate } : {}),
+    ...(answer.extName ? { extName: answer.extName } : {}),
     priv_status: 1,
     is_free_part: 0,
     lite_auth: 1,
@@ -688,7 +773,7 @@ const tryLiteAuthAudio = async (req, res, targetPath) => {
     res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Length': Buffer.byteLength(body),
-      'X-Folia-Lite': 'auth',
+      'X-Folia-Lite': actual === quality ? 'auth' : 'auth-degraded',
       'Cache-Control': 'no-store',
     });
   }

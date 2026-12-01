@@ -64,8 +64,9 @@ xcodebuild -project Folia.xcodeproj -scheme Folia -configuration Release \
 | 平台 | `FOLIA_KUGOU_PLATFORM=lite`（概念版协议），要退回标准版改成 `standard` |
 | 播放地址 | 页面 `<audio crossOrigin="anonymous">` 走同源 `/__audio?u=`，透传 Range、补 Referer、加 CORS |
 | 免费听 | 登录态下 `/song/url` 先换 auth 票据走 `/song/url/auth`，非会员也能拿完整标准音质；拿不到再回退原接口 |
+| 音质 | 前端要哪一档就透传哪一档（`128` / `320` / `flac` / `high`），回包按上游真正给的标；领了当天 VIP 就能拿到 320 / 无损 |
 | 设备身份 | guid / dev / webgl 指纹首次生成后落盘复用，避免「每次请求换一台机器」触发的 20028 风控 |
-| 每日 VIP | 登录后前端自动领当天 VIP 并升级；网关按北京自然日限流，一天最多两次上游调用 |
+| 每日 VIP | 读账号时领、播放前按北京自然日补领（跨过午夜也补）；领到后清取址缓存，下一首即生效；网关一天最多放两次上游 |
 | 登录态 | 酷狗 cookie 合并：设备 cookie → 前端 cookie → 请求头补键，删掉 query 里的旧副本 |
 | 冷启动 | 网关懒启动，只有一个 provider 时无额外等待；WKWebView 轮询 `/__health` |
 | 闪退 | WebContent 进程终止自动重载；Node 侧只跑单服务，常驻约 69 MB |
@@ -73,7 +74,7 @@ xcodebuild -project Folia.xcodeproj -scheme Folia -configuration Release \
 
 ## 已知限制
 
-- 概念版的「免费听」给的是 **128 kbps 标准音质**；320 / 无损仍是会员权益，非会员拿不到。
+- 概念版的「免费听」给的是 **128 kbps 标准音质**；320 / 无损要等当天那一次 VIP 领到之后才有，并且要在音质设置里选到对应档位。
 - 未登录只有 60 秒试听，要完整曲目必须登录概念版账号（概念版与标准版的 token 不通用，需重新登录）。
 - 自动领 VIP 依赖概念版的活动接口，属于平台营销策略，接口或规则随时可能变；一天只领一次，别频繁调。
 - 数字专辑、地区限制曲目，任何客户端都拿不到。

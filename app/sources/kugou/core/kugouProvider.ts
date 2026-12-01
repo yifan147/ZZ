@@ -855,7 +855,13 @@ export const createKugouSource = (env: KugouSourceTexts, transport: KugouTranspo
         };
     };
 
+    // 概念版的一天 VIP 只在「读账号」时领一次，App 跨过午夜一直开着就再也领不到：
+    // 第二天所有歌曲又退回 128。这里记下最近一次检查的是哪一天，播放前补一次，
+    // 同一天内不重复打接口（网关那边一天也只放两次，多问只会拿到空包）。
+    let youthVipClaimDay = '';
+
     const ensureKugouYouthVip = async (userId?: string): Promise<boolean> => {
+        youthVipClaimDay = getKugouReceiveDay();
         try {
             const token = transport.sessionToken();
             const params = {
@@ -904,6 +910,16 @@ export const createKugouSource = (env: KugouSourceTexts, transport: KugouTranspo
             console.warn('[KugouProvider] youth-vip-check:failed', error);
         }
         return false;
+    };
+
+    /**
+     * 每天的 VIP 在播放前补领。一天只试一次；没登录就不试（概念版权益接口要 cookie）。
+     * 领到之后网关会清掉取址缓存，下一次请求就能拿 320 / 无损。
+     */
+    const ensureDailyYouthVip = async (): Promise<void> => {
+        if (youthVipClaimDay === getKugouReceiveDay()) return;
+        if (!transport.sessionToken()) return;
+        await ensureKugouYouthVip(getKugouUserId() || undefined);
     };
 
     // 搜专辑（`/search?type=album`）和歌单（`type=special`）。2026-10-31 实测两种不带账号也有结果，条目在 data.lists：
@@ -1314,6 +1330,8 @@ export const createKugouSource = (env: KugouSourceTexts, transport: KugouTranspo
             'playback.audio@1': {
                 async getAudioSource(song, quality): Promise<FoliumSourceAudio | null> {
                     const isCloud = song.variant === 'cloud';
+                    // 概念版：跨天之后先补领当天的 VIP，否则这一整天都只能拿 128。
+                    if (!isCloud) await ensureDailyYouthVip();
                     const hash = (dataText(song.data, 'hash') || song.lyricIds?.kugou || song.id).toUpperCase();
                     const qualities = isCloud ? [quality] : qualityFallbacks(quality);
                     const albumId = dataText(song.data, 'albumId');
