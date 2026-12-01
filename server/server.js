@@ -509,21 +509,28 @@ const vipClaimFile = path.join(DATA.root, 'kugou-vip-claim.json');
 
 const beijingDay = () => new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
+// 账本常驻内存，只在变化时落盘：这段代码在每首歌的取址路径上，同步读文件会挡住事件循环。
+let vipLedger = null;
+
 const readVipLedger = () => {
+  const day = beijingDay();
+  if (vipLedger && vipLedger.day === day) return vipLedger;
+  let accounts = {};
   try {
     const saved = JSON.parse(fs.readFileSync(vipClaimFile, 'utf8'));
-    if (saved && saved.day === beijingDay() && saved.accounts && typeof saved.accounts === 'object') {
-      return { day: saved.day, accounts: saved.accounts };
+    if (saved && saved.day === day && saved.accounts && typeof saved.accounts === 'object') {
+      accounts = saved.accounts;
     }
   } catch {
     // 首次，或跨天了
   }
-  return { day: beijingDay(), accounts: {} };
+  vipLedger = { day, accounts };
+  return vipLedger;
 };
 
-const writeVipLedger = (ledger) => {
+const writeVipLedger = () => {
   try {
-    fs.writeFileSync(vipClaimFile, JSON.stringify(ledger));
+    fs.writeFileSync(vipClaimFile, JSON.stringify(vipLedger));
   } catch (error) {
     log('vip ledger not saved:', error.message);
   }
@@ -534,22 +541,41 @@ const vipAccountOf = (cookie) => {
   return map.get('userid') || map.get('kugouid') || '';
 };
 
+const vipEntryOf = (cookie) => {
+  const account = vipAccountOf(cookie);
+  if (!account) return null;
+  const entry = readVipLedger().accounts[account];
+  return { account, entry: entry && typeof entry === 'object' ? entry : {} };
+};
+
 /** slot 是 'claim'（领当天）或 'upgrade'（升级奖励）。 */
 const vipSlotClaimed = (cookie, slot) => {
-  const account = vipAccountOf(cookie);
-  if (!account) return false;
-  const entry = readVipLedger().accounts[account];
-  return Boolean(entry) && entry[slot] === beijingDay();
+  const found = vipEntryOf(cookie);
+  return Boolean(found) && found.entry[slot] === beijingDay();
 };
 
 const markVipSlot = (cookie, slot) => {
-  const account = vipAccountOf(cookie);
-  if (!account) return;
-  const ledger = readVipLedger();
-  const entry = ledger.accounts[account] || {};
-  entry[slot] = beijingDay();
-  ledger.accounts[account] = entry;
-  writeVipLedger(ledger);
+  const found = vipEntryOf(cookie);
+  if (!found) return;
+  found.entry[slot] = beijingDay();
+  readVipLedger().accounts[found.account] = found.entry;
+  writeVipLedger();
+};
+
+// 一天里失败最多试这么多次：接口挂了或网络抖，下一首还能再试；但不会一直问，免得进风控
+const VIP_ATTEMPT_LIMIT = 3;
+
+const vipAttemptsOf = (cookie) => {
+  const found = vipEntryOf(cookie);
+  return found ? Number(found.entry.attempts || 0) : 0;
+};
+
+const bumpVipAttempts = (cookie) => {
+  const found = vipEntryOf(cookie);
+  if (!found) return;
+  found.entry.attempts = Number(found.entry.attempts || 0) + 1;
+  readVipLedger().accounts[found.account] = found.entry;
+  writeVipLedger();
 };
 
 /** 返回 true 表示已经拦下（今天这一格用过了），调用方直接结束。 */
@@ -805,6 +831,7 @@ const ensureDailyVip = async (cookie) => {
   if (!KUGOU_IS_LITE) return;
   if (!hasKugouSession(cookie)) return;
   if (vipSlotClaimed(cookie, 'claim')) return;
+  if (vipAttemptsOf(cookie) >= VIP_ATTEMPT_LIMIT) return;
 
   const account = vipAccountOf(cookie);
   if (!account) return;
@@ -825,11 +852,16 @@ const ensureDailyVip = async (cookie) => {
 
   const task = (async () => {
     const ok = await claimDailyVip(cookie);
-    markVipSlot(cookie, 'claim');
-    markVipSlot(cookie, 'upgrade');
-    // 权益变了，按 hash 缓存的旧地址（可能是非会员档）全部作废
-    if (ok) liteAudioCache.clear();
-    log('vip ensured:', ok, account.slice(0, 6));
+    if (ok) {
+      markVipSlot(cookie, 'claim');
+      markVipSlot(cookie, 'upgrade');
+      // 权益变了，按 hash 缓存的旧地址（可能是非会员档）全部作废
+      liteAudioCache.clear();
+    } else {
+      // 失败了不封死：今天还有两次机会，下一首再试
+      bumpVipAttempts(cookie);
+    }
+    log('vip ensured:', ok, `${account.slice(0, 6)} attempts=${vipAttemptsOf(cookie)}`);
   })()
     .catch((error) => log('vip ensure failed:', error && error.message ? error.message : error))
     .finally(() => vipClaims.delete(account));
