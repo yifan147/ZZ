@@ -1,0 +1,24 @@
+{
+  "author": "木头",
+  "repoName": "木头的 Cyanide 源",
+  "tweaks": [
+    {
+      "author": "木头",
+      "description": "测试插件：运行后在 Cyanide 日志里打印一行字，验证源和脚本能正常下载执行。不改任何系统界面，注销/重启即消失。",
+      "id": "mutou.hello-test",
+      "name": "连接测试",
+      "scriptURL": "https://raw.githubusercontent.com/yifan147/ZZ/main/cyanide/tweaks/hello-test.js",
+      "symbol": "checkmark.circle",
+      "version": "1.0.0"
+    },
+    {
+      "id": "mutou.thermal-monitor",
+      "name": "温控状态监测（iPhone 14）",
+      "description": "每隔几秒读取系统温控等级（nominal/fair/serious/critical），变化时写进 Cyanide 日志。只监测不改温控，用于验证 Powercuff nominal 是否压得住真实温控。",
+      "version": "1.0.0",
+      "symbol": "thermometer.medium",
+      "author": "木头",
+      "scriptURL": "https://raw.githubusercontent.com/yifan147/ZZ/main/cyanide/tweaks/thermal-monitor.js"
+    }
+  ]
+}
