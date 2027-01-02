@@ -1,4 +1,4 @@
-// FloatWin 3.1.0 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
+// FloatWin 3.2.0 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
 //
 // 原理：在 SpringBoard 里建一个触控穿透的宿主窗口（SBFTouchPassThroughWindow，windowLevel 2001），
 // 窗口里放一个 stage（方向层），所有悬浮界面（小白条、小窗、迷你小窗、选择面板、删除区、提示）都在 stage 的
@@ -48,6 +48,16 @@
 //     · 3.1.0：黑屏修复——① 系统旋转（窗口坐标系尺寸变化）时整套悬浮层暂停并隐藏宿主窗口，等系统转完再一次性重排，
 //       不再和旋转动画抢窗口；② 去掉窗口阴影 / shadowPath 与全局无差别 deactivation 拦截（它们会渲染出黑色大块 / 让别的场景黑一下）；
 //       ③ 切 App / 滑任务卡片 / 场景被系统暂停时用最近一帧画面盖住小窗，不再闪黑；④ 四边缩放热区加宽到 24pt、白边加粗，更好按。
+//     · 3.2.0：整体修复——
+//       ① 输入法真正显示在小窗里：App 画面改用 SpringBoard 自己的场景视图（SBSceneHandle.newSceneViewController），
+//          并把场景句柄加入 SBSceneManager 的前台列表、给场景挂事件延迟扩展（同 MilkyWay 的做法），
+//          这样 App 自己的键盘会作为场景的一部分渲染并跟着内容一起缩放，不再整条铺在屏幕底部；
+//       ② 不再「应用没转它也转」：方向只跟随窗口坐标系 / 系统界面真实旋转，去掉 UIDevice 物理方向兜底；
+//          前台 App 锁竖屏、手机斜过来时整套悬浮层保持竖屏不动；
+//       ③ 侧边小白条更好滑出：可见小白条 10×58、透明触摸区 26×84，往屏幕里滑 12pt 就展开面板（原来 24pt）；
+//       ④ 小窗内容更容易点：四边缩放热区收窄到 14pt（原来 24pt 会挡住返回键等边缘控件）、白边 4pt（按住 9pt），
+//          方向层点击手势不再延迟/取消 App 的点击；顶部三点热区 72×32；
+//       ⑤ 三点长按 0.3 秒即可拖动窗口（原来 0.16 秒太容易误触、也不好按）。
 //   迷你小窗（贴边的小图标）
 //     · 单击 → 恢复小窗；双击 → 全屏；按住拖动 → 松手吸到最近的左右边（记住位置）
 //   方向
@@ -56,7 +66,7 @@
 //
 // 脚本运行在 SpringBoard，重启 / respring 后失效，需要重新打开 jinsb 注入。
 
-var FW_VERSION = "3.1.0";
+var FW_VERSION = "3.2.0";
 var FW_ID = "com.jinsb.floatwin";
 var FW_PREFIX = "fw.";
 var GT_CLASS = "SBCaptureHardwareButton";
@@ -66,10 +76,11 @@ var DEFAULT_W_RATIO = 0.56;                 // 新开小窗宽度 = 逻辑屏宽
 var MIN_W_RATIO = 0.34, MAX_W_RATIO = 0.93; // 拖边沿缩放上下限（按逻辑屏宽）
 var OVER_PULL = 16;                         // 越过最小/最大极限多少 pt 生效
 var HOLD_PULL = 6, HOLD_FULL_MS = 600;      // 超过最大极限再拉多少 pt 并停顿多久 → 全屏
-var EDGE = 24;                              // 四边缩放热区厚度（3.1.0 从 16 加宽到 24，贴着白边，按住即缩放、更好按）
-var RIM_W = 3.5, RIM_W_ACTIVE = 8;          // 白边平时 3.5pt；按住白边调大小时加粗到 8pt，松手恢复
-var HANDLE_W = 8, HANDLE_H = 54, HANDLE_PULL = 24; // 侧边小白条；HANDLE_PULL = 往屏幕里滑多少 pt 出现应用面板
-var NAV_W = 66, NAV_H = 30, NAV_TOP = 4;    // 顶部指示条热区
+var EDGE = 14;                              // 四边缩放热区厚度（3.2.0：14pt；24pt 会挡住返回键等边缘控件，导致「有地方点不到」）
+var RIM_W = 4, RIM_W_ACTIVE = 9;            // 白边平时 4pt；按住白边调大小时加粗到 9pt，松手恢复
+var HANDLE_W = 10, HANDLE_H = 58, HANDLE_PULL = 12; // 侧边小白条（可见 10×58）；HANDLE_PULL = 往屏幕里滑 12pt 就出现应用面板
+var HANDLE_HIT_W = 26, HANDLE_HIT_H = 86;    // 3.2.0：小白条的透明触摸区（贴近屏幕边缘那一侧，更容易按住/滑出）
+var NAV_W = 72, NAV_H = 32, NAV_TOP = 2;    // 顶部指示条热区（3.2.0 放大到 72×32，三点更好按）
 var NAV_PILL_W = 40, NAV_PILL_H = 18, DOT = 4, DOT_GAP = 4; // 指示条 + 三个小点
 var NAV_BTN_W = 40, NAV_BTN_H = 28, NAV_BTN_GAP = 4, NAV_BTN_TOP = 5; // 关闭/放大/缩小
 var MINI = 54, MINI_ICON = 42, MINI_MARGIN = 4;
@@ -112,6 +123,7 @@ var ROT_HOLD_MS = 900;    // 系统旋转动画大概 0.4~0.5s，多等一会儿
 var ifaceSeen = 0, ifaceSeenAt = 0; // 方向读数稳定判定（避免手机晃一下来回翻）
 var uiSeen = 0;           // 最近一次系统界面方向读数（用于提前发现系统旋转）
 var shieldFrontSeen = ""; // 0.25s 巡检用：最近一次前台 App（变化时尽快盖防黑屏快照）
+var handlePill = null;    // 小白条可见的白色胶囊（外层 handleView 是 26×86 透明触摸区）
 
 // ---------- 基础工具 ----------
 function C(name) { try { return cls(name); } catch (e) { return null; } }
@@ -274,12 +286,13 @@ function infoFor(iface) {
   var w = wantLand ? longS : shortS;
   var h = wantLand ? shortS : longS;
   var rot = 0;
-  if (wantLand !== coordLand) {
+  if (wantLand && !coordLand) {
+    // 3.2.0：宿主窗口坐标系还是竖屏，但屏幕 / 前台画面确实是横屏（少数不旋转窗口的场景）→ 旋转 stage 跟随（3 → +90°、4 → -90°）
+    rot = (iface === 4) ? -90 : 90;
+  } else if (!wantLand && coordLand) {
+    // 关闭「跟随横屏」时：坐标系已经是横屏，把 stage 反向转回物理竖屏
     var ui = uiInterfaceOrientation();
-    var coordIface = coordLand ? ((ui === 3 || ui === 4) ? ui : 3) : 1;
-    var diff = angleOfIface(wantLand ? iface : 1) - angleOfIface(coordIface);
-    if (diff === 180 || diff === -180) diff = 0;   // 不应该出现：别把整套界面倒过来
-    rot = diff;
+    rot = (ui === 3) ? -90 : ((ui === 4) ? 90 : 0);
   }
   return { iface: (iface === 2 ? 2 : iface), land: wantLand, w: w, h: h, rot: rot };
 }
@@ -314,31 +327,32 @@ function frontSceneOrientation() {
   if (o === 2) o = 1;
   return o;
 }
-// 方向来源按优先级合并（3.0.5）：
-//   1. 系统界面方向（activeInterfaceOrientation）是横屏（3/4）→ 跟随系统/前台横屏画面（最准，窗口坐标系就是这个方向）；
-//   2. 前台 App 自身场景方向是横屏（3/4）→ 跟随横屏画面（横屏游戏、强制横屏 App）；
-//   3. 设备物理方向是横屏（3/4）→ 系统还停在竖屏（前台 App 锁竖屏 / 桌面不旋转）时也跟随手机横过来；
-//   4. 设备竖屏（1）→ 竖屏；平放 / 未知（0、5）→ 收到过有效方向就保持当前方向（不来回翻）。
+// 方向判定（3.2.0 重写）：
+//   只跟随「真正发生的系统旋转」——宿主窗口场景的屏幕尺寸（physScreen：竖屏 390×844 / 横屏 844×390）
+//   以及系统界面方向 activeInterfaceOrientation。**不再用 UIDevice 物理方向兜底**：前台 App 锁竖屏时
+//   手机斜过来，屏幕本身并没有转，整套悬浮层和小窗内容必须保持竖屏不动（3.1.0 之前手机一斜就跟着转，
+//   就是用户反馈的「应用都没转、它也反转」）。
+//   · 宿主坐标系已经是横屏（844×390）：方向取系统界面方向 3/4，读不到就取前台场景方向，再不行沿用当前横屏侧；
+//   · 宿主坐标系还是竖屏：正常保持竖屏；只有系统界面或前台 App 明确横屏（3/4）而窗口坐标系还没转时，
+//     才把 stage 旋转 ±90° 跟随；只有手机物理倾斜、应用与系统都没转时保持竖屏不动。
 function readOrientation() {
-  var devRaw = 0, got = false;
-  safe("readUIDev", function () {
-    var d = C("UIDevice").currentDevice();
-    if (d) { var v = Number(d.orientation()); devRaw = isFinite(v) ? v : 0; got = true; }
-  });
-  var dev = (devRaw === 2) ? 1 : devRaw;
+  var ps = physScreen();
+  var coordLand = ps[2] > ps[3];
   var ui = uiInterfaceOrientation();
   var fr = frontSceneOrientation();
-  var pick = 0;
-  if (dev >= 1 && dev <= 4) sawDevOrient = true;
-  if (ui === 3 || ui === 4) pick = ui;
-  else if (fr === 3 || fr === 4) pick = fr;
-  else if (dev === 3 || dev === 4) pick = dev;
-  else if (dev === 1) pick = 1;
-  else if (got && sawDevOrient) pick = orientation.iface || 1;
-  else if (ui) pick = ui;
-  else if (fr) pick = fr;
-  else pick = orientation.iface || 1;
-  var src = "dev " + devRaw + ", ui " + ui + ", front " + fr;
+  var pick = 1;
+  if (coordLand) {
+    if (ui === 3 || ui === 4) pick = ui;
+    else if (fr === 3 || fr === 4) pick = fr;
+    else pick = (orientation.iface === 3 || orientation.iface === 4) ? orientation.iface : 3;
+  } else {
+    // 窗口坐标系还没转，但系统界面或前台 App 已经明确横屏（横屏游戏 / 系统不旋转窗口坐标的旧行为）→ 旋转 stage 跟随；
+    // 只有物理倾斜（ui/front 都还是竖屏）时保持竖屏，不会再「应用没转它也跟着转」
+    if (ui === 3 || ui === 4) pick = ui;
+    else if (fr === 3 || fr === 4) pick = fr;
+    else pick = 1;
+  }
+  var src = "coord " + Math.round(ps[2]) + "x" + Math.round(ps[3]) + ", ui " + ui + ", front " + fr;
   if (src !== lastOrientSrc) {
     lastOrientSrc = src;
     log("[FloatWin] orientation sources: " + src);
@@ -402,6 +416,9 @@ function ensureStage() {
     // cancelsTouchesInView = false：菜单没展开时不会影响小窗里 App 的点击。
     addGesture("UITapGestureRecognizer", FW_PREFIX + "win.stageTap", stage, function (g) {
       if (typeof g.setCancelsTouchesInView_ === "function") g.setCancelsTouchesInView_(false);
+      // 3.2.0：菜单没展开时方向层的点击手势不能延迟 / 取消 App 的点击，否则小窗里有些地方会点不动
+      if (typeof g.setDelaysTouchesBegan_ === "function") g.setDelaysTouchesBegan_(false);
+      if (typeof g.setDelaysTouchesEnded_ === "function") g.setDelaysTouchesEnded_(false);
     });
     holder.addSubview_(stage);
     log("[FloatWin] stage ready");
@@ -499,9 +516,7 @@ function physKeyNow() {
 function checkOrientation(force) {
   var now = Date.now();
   var pk = physKeyNow();
-  var uiNow = uiInterfaceOrientation();
   var settled = false;
-  var pkChanged = false;
   if (pk !== physKey) {
     if (physKey) {
       rotHoldUntil = now + ROT_HOLD_MS;
@@ -509,14 +524,7 @@ function checkOrientation(force) {
       log("[FloatWin] system rotation " + physKey + " -> " + pk + " (overlay paused)");
     }
     physKey = pk;
-    pkChanged = true;
-  } else if (uiNow && uiSeen && uiNow !== uiSeen) {
-    // 窗口场景尺寸还没变、但系统界面方向已经变了：同样提前进入过渡保护（更早避开旋转动画）
-    rotHoldUntil = now + ROT_HOLD_MS;
-    if (host && !host.isHidden()) { setHostVisible(false); rotHidHost = true; }
-    log("[FloatWin] interface rotation " + uiSeen + " -> " + uiNow + " (overlay paused)");
   }
-  if (uiNow) uiSeen = uiNow;
   if (now < rotHoldUntil) return false;
   if (rotHidHost) {
     rotHidHost = false;
@@ -531,7 +539,6 @@ function checkOrientation(force) {
     orientation = infoFor(iface);
     orientationReady = true;
     ifaceSeen = iface; ifaceSeenAt = now;
-    uiSeen = uiInterfaceOrientation() || uiSeen;
     applyStageGeometry();
     return false;
   }
@@ -552,7 +559,7 @@ function checkOrientation(force) {
       if (win) {
         if (win.mode === "win") {
           refreshSceneMetrics(win);
-          if (win.pview) setFrame(win.pview, [0, 0, win.sceneSize[0], win.sceneSize[1]]);
+          setSceneViewFrames(win);
           layoutWindow(win, frameFromRel(win), true);
         } else {
           layoutMini(win);
@@ -584,7 +591,7 @@ function checkOrientation(force) {
         refreshSceneMetrics(win);
         layoutWindow(win, frameFromRel(win), true);
         saveRel(win);
-        if (win.pview) setFrame(win.pview, [0, 0, win.sceneSize[0], win.sceneSize[1]]);
+        setSceneViewFrames(win);
       }
     } else {
       layoutMini(win);
@@ -856,19 +863,25 @@ function setHandleTop(top) {
 function ensureHandle() {
   if (!active || !switchOn || hostFailed || !holder || !stage) return;
   if (!Pbool("showHandle", true)) {
-    if (handleView) { removeView(handleView); handleView = null; }
+    if (handleView) { removeView(handleView); handleView = null; handlePill = null; }
     return;
   }
   if (!handleView) {
     var v = null;
     safe("handleBuild", function () {
-      v = C("UIView").alloc().initWithFrame_([0, 0, HANDLE_W, HANDLE_H]);
-      v.setBackgroundColor_(white(0.97));
+      // 3.2.0：外层是 26×86 的透明触摸区（贴边那一侧，手指更容易按住）；里面是可看见的 10×58 白色胶囊
+      v = C("UIView").alloc().initWithFrame_([0, 0, HANDLE_HIT_W, HANDLE_HIT_H]);
+      v.setBackgroundColor_(clearColor());
       v.setUserInteractionEnabled_(true);
-      v.layer().setCornerRadius_(HANDLE_W / 2);
       v.setClipsToBounds_(false);
-      addShadow(v, 0.22, 4, 1);
-      // 按住小白条直接拖：往屏幕里侧滑 → 应用面板跟着手指出现，滑到图标上松手即打开；
+      handlePill = C("UIView").alloc().initWithFrame_([0, 0, HANDLE_W, HANDLE_H]);
+      handlePill.setBackgroundColor_(white(0.97));
+      handlePill.setUserInteractionEnabled_(false);
+      handlePill.layer().setCornerRadius_(HANDLE_W / 2);
+      handlePill.setClipsToBounds_(false);
+      addShadow(handlePill, 0.22, 4, 1);
+      v.addSubview_(handlePill);
+      // 按住小白条直接拖：往屏幕里侧滑 12pt → 应用面板跟着手指出现，滑到图标上松手即打开；
       // 上下拖 → 移动小白条位置
       addGesture("UIPanGestureRecognizer", FW_PREFIX + "handle.drag", v);
       // 单击：打开选择面板（网格，可滚动）
@@ -884,9 +897,15 @@ function layoutHandle() {
   if (!handleView) return;
   var b = handleBounds();
   var left = Pbool("handleLeft", false);
-  var x = left ? 0 : b.w - HANDLE_W;
-  setFrame(handleView, [x, handleTop(), HANDLE_W, HANDLE_H]);
-  safe("handleRadius", function () { handleView.layer().setCornerRadius_(HANDLE_W / 2); });
+  var x = left ? 0 : b.w - HANDLE_HIT_W;
+  // 透明触摸区以可见胶囊为中心上下各多留 14pt
+  var pad = (HANDLE_HIT_H - HANDLE_H) / 2;
+  var top = clamp(handleTop() - pad, b.topMin - pad, b.topMax + pad);
+  setFrame(handleView, [x, top, HANDLE_HIT_W, HANDLE_HIT_H]);
+  if (handlePill) {
+    setFrame(handlePill, [left ? 0 : HANDLE_HIT_W - HANDLE_W, (HANDLE_HIT_H - HANDLE_H) / 2, HANDLE_W, HANDLE_H]);
+    safe("handleRadius", function () { handlePill.layer().setCornerRadius_(HANDLE_W / 2); });
+  }
 }
 function saveHandlePos() {
   safe("saveHandleY", function () {
@@ -918,11 +937,12 @@ function handleDragGesture(g) {
   var inward = left ? (p[0] - d.pt[0]) : (d.pt[0] - p[0]);
   var dy = p[1] - d.pt[1];
   if (!d.mode) {
-    if (inward >= HANDLE_PULL && inward >= Math.abs(dy) * 0.8) {
+    // 3.2.0：往屏幕里滑 12pt（且比上下偏移更明显）就展开面板，比原来 24pt 更容易滑出
+    if (inward >= HANDLE_PULL && inward >= Math.abs(dy) * 0.55) {
       d.mode = "pull";
       openPicker({ interactive: true });
       if (picker) pickerDragMove(p);
-    } else if (Math.abs(dy) >= 8 && inward < HANDLE_PULL * 0.6) {
+    } else if (Math.abs(dy) >= 6 && inward < HANDLE_PULL) {
       d.mode = "move";
     }
   }
@@ -1530,8 +1550,199 @@ function acquireAssertion(w) {
     }
   });
 }
+// ---------- 3.2.0：用 SpringBoard 自己的场景视图承载 App（输入法才会显示在小窗里） ----------
+// uiPresentationManager 的 presentationView 只是把场景图层"投"出来：键盘是另一个进程（InputUI）的场景，
+// 只有 SpringBoard 真正的场景视图（SBSceneHandle.newSceneViewController）会把它作为场景的一部分托管进来，
+// 并且需要把场景句柄加入 SBSceneManager 的前台列表 + 给场景挂 _UISceneEventDeferringExtension，
+// 键盘焦点和按键事件才会交给小窗里的 App（做法同 MilkyWay）。拿不到场景视图时回退到 presenter。
+function classDescOf(o) {
+  return safe("clsDesc", function () {
+    var c = o && o.class && o.class();
+    var d = c && c.description && c.description();
+    return d ? String(d) : "";
+  }, "");
+}
+function sceneManagers() {
+  var out = [];
+  safe("sm1", function () {
+    var hs = hostScene();
+    if (!hs) return;
+    if (hs.respondsToSelector_("sceneManager")) { var m = hs.sceneManager(); if (m) out.push(m); }
+  });
+  safe("sm2", function () {
+    var Coord = C("SBSceneManagerCoordinator");
+    if (!Coord) return;
+    if (Coord.respondsToSelector_("mainDisplaySceneManager")) { var m = Coord.mainDisplaySceneManager(); if (m) out.push(m); }
+  });
+  safe("sm3", function () {
+    var hs = hostScene();
+    if (!hs || !hs.respondsToSelector_("delegate")) return;
+    var d = hs.delegate();
+    if (d) out.push(d);
+  });
+  return out;
+}
+function sceneHandleInfo(scene) {
+  if (!scene) return null;
+  var ms = sceneManagers();
+  for (var i = 0; i < ms.length; i++) {
+    var m = ms[i];
+    var h = safe("sceneHandleGet", function () {
+      if (!m.respondsToSelector_("existingSceneHandleForScene:")) return null;
+      return m.existingSceneHandleForScene_(scene);
+    }, null);
+    if (h) return { manager: m, handle: h };
+  }
+  return null;
+}
+// 让 SpringBoard 把托管场景算作「前台里显示的 App」：键盘焦点协调器才会接受 App 的键盘请求
+function addHandleToSets(manager, handle) {
+  if (!manager || !handle) return;
+  var keys = ["externalApplicationSceneHandles", "_externalApplicationSceneHandles",
+              "externalForegroundApplicationSceneHandles", "_externalForegroundApplicationSceneHandles"];
+  for (var i = 0; i < keys.length; i++) {
+    (function (k) {
+      safe("handleSetAdd", function () {
+        var set = manager.valueForKey_(k);
+        if (set && set.respondsToSelector_("addObject:")) set.addObject_(handle);
+      });
+    })(keys[i]);
+  }
+  safe("handleReportAdd", function () {
+    if (manager.respondsToSelector_("_addReportedForegroundExternalApplicationSceneHandle:"))
+      manager._addReportedForegroundExternalApplicationSceneHandle_(handle);
+  });
+}
+function removeHandleFromSets(manager, handle) {
+  if (!manager || !handle) return;
+  var keys = ["externalApplicationSceneHandles", "_externalApplicationSceneHandles",
+              "externalForegroundApplicationSceneHandles", "_externalForegroundApplicationSceneHandles"];
+  for (var i = 0; i < keys.length; i++) {
+    (function (k) {
+      safe("handleSetRemove", function () {
+        var set = manager.valueForKey_(k);
+        if (set && set.respondsToSelector_("removeObject:")) set.removeObject_(handle);
+      });
+    })(keys[i]);
+  }
+  safe("handleReportRemove", function () {
+    if (manager.respondsToSelector_("_removeReportedForegroundExternalApplicationSceneHandle:"))
+      manager._removeReportedForegroundExternalApplicationSceneHandle_(handle);
+  });
+}
+// 给场景挂事件延迟扩展：键盘按键 / 文本输入事件才会转给 App 而不是落在 SpringBoard 窗口
+function attachEventDeferring(w) {
+  if (!w || !w.scene) return;
+  var Ext = C("_UISceneEventDeferringExtension"), HostC = C("_UISceneEventDeferringHostComponent");
+  if (!Ext || !HostC) return;
+  safe("deferAttach", function () {
+    if (!w.scene.respondsToSelector_("addExtension:")) return;
+    var has = w.scene.respondsToSelector_("conformsToExtension:") && w.scene.conformsToExtension_(Ext);
+    if (!has) w.scene.addExtension_(Ext);
+    if (!w.scene.respondsToSelector_("componentForExtension:ofClass:")) return;
+    var comp = w.scene.componentForExtension_ofClass_(Ext, HostC);
+    if (!comp) return;
+    if (!w.deferPath) {
+      var VC = C("UIViewController");
+      var path = VC ? safe("deferVC", function () { return VC.alloc().init(); }, null) : null;
+      if (path && path.respondsToSelector_("setView:")) safe("deferPathView", function () { path.setView_(host); });
+      w.deferPath = path;
+    }
+    if (w.deferPath && comp.respondsToSelector_("setValue:forKey:")) {
+      safe("deferPathSet", function () { comp.setValue_forKey_(w.deferPath, "_firstResponderTrackingSelectionPath"); });
+    }
+    if (comp.respondsToSelector_("sceneDidActivate:")) {
+      var flags = 0;
+      safe("deferFlags", function () {
+        if (comp.respondsToSelector_("valueForKey:")) flags = Number(comp.valueForKey_("_flags")) || 0;
+      });
+      if (!(flags & 1)) safe("deferActivate", function () { comp.sceneDidActivate_(w.scene); });
+    }
+    w.deferComp = comp;
+  });
+}
+function registerSceneForeground(w) {
+  if (!w || !w.scene) return;
+  var info = sceneHandleInfo(w.scene);
+  if (!info) {
+    if (w.bundle && !w.handleWarned) { w.handleWarned = true; log("[FloatWin] no scene handle for " + w.bundle); }
+    return;
+  }
+  w.sceneHandle = info.handle;
+  w.sceneMgr = info.manager;
+  addHandleToSets(info.manager, info.handle);
+  attachEventDeferring(w);
+  log("[FloatWin] scene handle foreground registered for " + w.bundle);
+}
+function unregisterSceneForeground(w) {
+  if (!w) return;
+  if (w.sceneMgr && w.sceneHandle) removeHandleFromSets(w.sceneMgr, w.sceneHandle);
+  w.sceneMgr = null; w.sceneHandle = null; w.deferComp = null;
+}
+// SpringBoard 自己的场景视图（包含键盘等外部场景图层）
+function createNativeSceneView(w, scene, sz) {
+  var info = sceneHandleInfo(scene);
+  if (!info) return false;
+  var handle = info.handle;
+  if (!handle.respondsToSelector_("newSceneViewController")) return false;
+  var vc = safe("newSceneVC", function () { return handle.newSceneViewController(); }, null);
+  if (!vc) return false;
+  var view = safe("sceneVCView", function () { return vc.view(); }, null);
+  if (!view) {
+    safe("sceneVCInv0", function () { if (vc.respondsToSelector_("invalidate")) vc.invalidate(); });
+    return false;
+  }
+  w.sceneHandle = handle; w.sceneMgr = info.manager; w.sceneVC = vc; w.usedNativeView = true;
+  var inner = safe("sceneVCInner", function () { return vc.respondsToSelector_("_sceneView") ? vc._sceneView() : null; }, null);
+  w.sceneInner = inner;
+  w.pview = view;
+  safe("sceneVCSetup", function () {
+    if (vc.respondsToSelector_("setContentReferenceSize:withContentOrientation:andContainerOrientation:"))
+      vc.setContentReferenceSize_withContentOrientation_andContainerOrientation_([sz[0], sz[1]], 1, 1);
+    if (vc.respondsToSelector_("setSceneResizesHostedContext:")) vc.setSceneResizesHostedContext_(true);
+    if (vc.respondsToSelector_("setDisplayMode:animationFactory:completion:")) vc.setDisplayMode_animationFactory_completion_(4, null, null);
+  });
+  var vs = (inner && inner !== view) ? [view, inner] : [view];
+  for (var i = 0; i < vs.length; i++) {
+    (function (v) {
+      safe("sceneViewStyle", function () {
+        v.setFrame_([0, 0, sz[0], sz[1]]);
+        if (v.respondsToSelector_("setActive:")) v.setActive_(true);
+        if (v.respondsToSelector_("setVisible:")) v.setVisible_(true);
+        if (v.respondsToSelector_("setOcclusionState:inSteadyState:")) v.setOcclusionState_inSteadyState_(0, true);
+        if (v.respondsToSelector_("_updateReferenceSize:andOrientation:")) v._updateReferenceSize_andOrientation_([sz[0], sz[1]], 1);
+        if (v.respondsToSelector_("setDisplayMode:animationFactory:completion:")) v.setDisplayMode_animationFactory_completion_(4, null, null);
+        if (v.respondsToSelector_("_refresh")) v._refresh();
+      });
+    })(vs[i]);
+  }
+  log("[FloatWin] native scene view attached for " + w.bundle + " (" + classDescOf(vc) + ")");
+  return true;
+}
+function setSceneViewFrames(w) {
+  if (!w || !w.sceneSize) return;
+  var sz = w.sceneSize;
+  if (w.pview) setFrame(w.pview, [0, 0, sz[0], sz[1]]);
+  if (w.sceneInner) setFrame(w.sceneInner, [0, 0, sz[0], sz[1]]);
+}
 function attachScene(w, scene) {
   var forwarded = keepSceneActive(scene);
+  var sz = sceneSize(scene);
+  // 3.2.0：优先使用 SpringBoard 自己的场景视图（键盘会跟着内容显示在小窗里）
+  if (createNativeSceneView(w, scene, sz)) {
+    if (w.presenter) { stopPresenter(w.presenter); w.presenter = null; }
+    w.scene = scene;
+    w.forward = true;
+    registerSceneForeground(w);
+    applySceneOrientation(w, orientation.iface, true);
+    refreshSceneMetrics(w);
+    setSceneViewFrames(w);
+    w.box.addSubview_(w.pview);
+    acquireAssertion(w);
+    return true;
+  }
+  // 回退：uiPresentationManager presenter（旧方式；键盘会留在屏幕底部外面）
+  w.usedNativeView = false;
   var presenter = safe("createPresenter", function () {
     return scene.uiPresentationManager().call("createPresenterWithIdentifier:", FW_ID + "." + (++presenterSeq));
   }, null);
@@ -1564,6 +1775,7 @@ function attachScene(w, scene) {
   setFrame(pview, [0, 0, w.sceneSize[0], w.sceneSize[1]]);
   w.box.addSubview_(pview);
   acquireAssertion(w);
+  log("[FloatWin] presenter attached for " + w.bundle);
   return true;
 }
 
@@ -1706,7 +1918,7 @@ function layoutWindow(w, frame, quiet, free) {
     }
     w.box.setCenter_([width / 2, contentH / 2]);
   });
-  if (w.pview) setFrame(w.pview, [0, 0, w.sceneSize[0], w.sceneSize[1]]);
+  setSceneViewFrames(w);
 
   kbReposition(); // 3.0.9：窗口移动 / 缩放后，输入法（键盘）跟着贴到窗口底部
   if (sizeChanged && !quiet) log("[FloatWin] layout " + Math.round(width) + "x" + Math.round(totalH) + " at " + Math.round(x) + "," + Math.round(y));
@@ -1867,9 +2079,8 @@ function stageTap(g) {
   // 点窗口顶部正中的三个小点 → 展开菜单
   if (pointInRect(p, w.frame[0] + (w.frame[2] - NAV_W) / 2, w.frame[1] + NAV_TOP, NAV_W, NAV_H)) {
     if (handleView) {
-      var b = handleBounds();
-      var hx = Pbool("handleLeft", false) ? 0 : b.w - HANDLE_W;
-      if (pointInRect(p, hx, handleTop(), HANDLE_W, HANDLE_H)) return; // 小白条压在窗口上时让小白条响应
+      var hf = handleView.frame();
+      if (pointInRect(p, Number(hf[0]), Number(hf[1]), Number(hf[2]), Number(hf[3]))) return; // 小白条压在窗口上时让小白条响应
     }
     toggleNav(w);
   }
@@ -2164,8 +2375,9 @@ function createWindow(bundle, scene) {
       dots.push(dot);
     }
     addGesture("UILongPressGestureRecognizer", FW_PREFIX + "win.nav.drag", nav, function (g) {
-      g.setMinimumPressDuration_(0.16);
-      g.setAllowableMovement_(12);
+      // 3.2.0：按住三个小点 0.3 秒即可拖动窗口（轻微手抖不会让长按失败）
+      g.setMinimumPressDuration_(0.3);
+      g.setAllowableMovement_(40);
     });
   });
 
@@ -2191,6 +2403,8 @@ function createWindow(bundle, scene) {
 
   win = {
     bundle: bundle, scene: null, presenter: null, pview: null,
+    sceneVC: null, sceneInner: null, sceneHandle: null, sceneMgr: null, usedNativeView: false,
+    deferPath: null, deferComp: null, handleWarned: false,
     group: group, clip: clip, rim: rim, box: box, shield: shield, snap: null, shieldOn: false, shieldAt: 0, shieldToken: "", snapAt: 0, shieldLogged: false,
     edgeL: edgeL, edgeR: edgeR, edgeT: edgeT, edgeB: edgeB,
     nav: nav, navPill: navPill, dots: dots,
@@ -2279,9 +2493,20 @@ function teardownWindow(w, keepForeground) {
   w.reqOrient = 0; w.reqAt = 0; w.unsupportedOrient = 0; w.orientLog = "";
   if (w.assertion) { safe("rbsInv", function () { w.assertion.invalidate(); }); w.assertion = null; }
   removeView(w.group);
-  stopPresenter(w.presenter);
+  unregisterSceneForeground(w);
+  if (w.usedNativeView) {
+    // 3.2.0：SpringBoard 场景视图 / 控制器要 invalidate，否则下次再开同一个 App 会复用坏掉的视图
+    if (w.sceneInner && w.sceneInner.respondsToSelector_("invalidate")) safe("sceneInnerInv", function () { w.sceneInner.invalidate(); });
+    if (w.sceneVC && w.sceneVC.respondsToSelector_("invalidate")) safe("sceneVCInv", function () { w.sceneVC.invalidate(); });
+    else if (w.pview && w.pview.respondsToSelector_("invalidate")) safe("sceneViewInv", function () { w.pview.invalidate(); });
+  } else {
+    stopPresenter(w.presenter);
+  }
   w.presenter = null;
   w.pview = null;
+  w.sceneVC = null;
+  w.sceneInner = null;
+  w.deferPath = null;
   releaseScene(w, keepForeground);
 }
 function closeWindow(w, keepForeground) {
@@ -2544,8 +2769,9 @@ function kbRestore() {
 function kbReposition() {
   var kv = kbHost;
   if (!kv) return;
-  if (Date.now() < rotHoldUntil) return; // 3.1.0：系统旋转动画期间不要缩放键盘
   var w = win;
+  if (w && w.usedNativeView) { if (kbInside) kbRestore(); return; } // 3.2.0：原生场景视图自带键盘
+  if (Date.now() < rotHoldUntil) return; // 3.1.0：系统旋转动画期间不要缩放键盘
   var want = !!(active && switchOn && w && !w.releasing && w.mode === "win" && Pbool("keyboard", true) && stage && !isLockScreen());
   var m = want ? safe("kbMetrics", function () { return kbMetricsOf(kv); }, null) : null;
   if (!m) { if (kbInside) kbRestore(); return; }
@@ -2601,10 +2827,40 @@ function unlockKeyboard(w) {
   if (w && w.keyboardLock) safe("kbUnlock", function () { w.keyboardLock.invalidate(); });
   if (w) { w.keyboardLock = null; w.lockTries = 0; }
 }
+// 3.2.0：触摸我们自己的宿主窗口时不要让系统把键盘焦点从 App 抢回 SpringBoard（同 MilkyWay）。
+// 输入法（InputUI）是独立进程；App 显示在 SpringBoard 的场景视图里时，只有键盘焦点一直留在 App 上，
+// 键盘才会作为场景的一部分留在小窗里。
+function isOwnHostWindow(winObj) {
+  if (!winObj || !host) return false;
+  if (winObj === host) return true;
+  if (safe("ownHostEq", function () { return !!winObj.isEqual_(host); }, false)) return true;
+  return Number(safe("ownHostTag", function () { return winObj.tag(); }, -1)) === HOST_TAG;
+}
+safe("kbFocusHookA", function () {
+  if (!C("SBKeyboardFocusCoordinator")) return;
+  hook("SBKeyboardFocusCoordinator", "shouldAllowInteractionTrackingKeyboardFocusUpdateForWindow:", function (self, orig, winObj) {
+    if (active && isOwnHostWindow(winObj)) return false;
+    return orig(winObj);
+  });
+});
+safe("kbFocusHookB", function () {
+  if (!C("SpringBoard")) return;
+  hook("SpringBoard", "_systemShellAllowsInteractionTrackingKeyboardFocusUpdateForWindow:", function (self, orig, winObj) {
+    if (active && isOwnHostWindow(winObj)) return false;
+    return orig(winObj);
+  });
+});
 // 3.0.9：每次键盘宿主视图重新布局（弹出 / 换高度 / 候选栏 / emoji 面板 / 收起）时把键盘放进小窗
 safe("kbHostHook", function () {
   if (!hook("UIInputSetHostView", "layoutSubviews", function (self, orig) {
     var r = orig();
+    // 3.2.0：原生场景视图模式下键盘（InputUI）由场景自己托管、已经画在小窗内容里，
+    // 不能再按旧办法把 SpringBoard 的键盘宿主视图缩放拖到窗口底部（那会把小窗内的键盘弄变形）
+    if (win && win.usedNativeView) {
+      if (kbInside) kbRestore();
+      kbHost = null;
+      return r;
+    }
     kbHost = self;
     if (active && switchOn) kbReposition();
     return r;
@@ -2777,7 +3033,7 @@ function maintainWindow() {
     pushForeground(w, true);
   }
   if (refreshSceneMetrics(w)) {
-    if (w.pview) setFrame(w.pview, [0, 0, w.sceneSize[0], w.sceneSize[1]]);
+    setSceneViewFrames(w);
     if (w.mode === "win" && !w.drag && !w.resize) {
       resyncRelToFrame(w);
       layoutWindow(w, frameFromRel(w), true);
@@ -2789,7 +3045,7 @@ function maintainWindow() {
   if (w.reqOrient && w.orient !== w.reqOrient && Date.now() - (w.reqAt || 0) > 900) {
     applySceneOrientation(w, orientation.iface, true);
     if (refreshSceneMetrics(w)) {
-      if (w.pview) setFrame(w.pview, [0, 0, w.sceneSize[0], w.sceneSize[1]]);
+      setSceneViewFrames(w);
       if (w.mode === "win" && !w.drag && !w.resize) {
         resyncRelToFrame(w);
         layoutWindow(w, frameFromRel(w), true);

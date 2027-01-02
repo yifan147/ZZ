@@ -1,8 +1,14 @@
-# FloatWin 悬浮小窗 3.1.0 · 完全按 vivo OriginOS 小窗机制 · jinsb 插件源
+# FloatWin 悬浮小窗 3.2.0 · 完全按 vivo OriginOS 小窗机制 · jinsb 插件源
 
 给 jinsb（iOS 27.0–27.2.1，Terminus 内核读写）用的**悬浮小窗**插件：贴在屏幕侧边的小白条直接往屏幕里侧滑就拉出应用面板，滑到图标上松手那个 App 就以**实时运行的真实画面**浮在当前 App 上方，按手机比例缩小显示，可触控、会刷新。
 
-> **3.1.0 修复版（本轮）**：**横一下出现黑色大块 + 切 App / 滑任务卡片小窗黑一下 + 缩放更好按 + 固定一个源链接** ——
+> **3.2.0 修复版（本轮）**：**输入法真正显示在小窗里 + 应用没转不再误转 + 小白条更好滑出 + 窗口内容更好点 + 三点 0.3 秒可移动** ——
+> ① **键盘显示在小窗里（原生场景视图）**：根因是 3.0.9 用 `uiPresentationManager` 的 `presentationView` 只投影场景图层，键盘属于独立进程 InputUI 的**另一个场景**，只有 SpringBoard 自己的场景视图才会把键盘作为场景的一部分渲染出来。3.2.0 照 MilkyWay 的做法改用 `SBSceneHandle.newSceneViewController()` 拿 SpringBoard 的 `SBAppSceneView` / `SBAppSceneInnerView` 承载 App（`vc.view` 放进小窗并 `setContentReferenceSize:withContentOrientation:andContainerOrientation:`、`setSceneResizesHostedContext:YES`、`_updateReferenceSize:andOrientation:`、`setActive/setVisible`、`setOcclusionState:0`、`setDisplayMode:4`、`_refresh`）；把场景句柄加进 `SBSceneManager` 的 `_externalApplicationSceneHandles` / `_externalForegroundApplicationSceneHandles` 并调 `_addReportedForegroundExternalApplicationSceneHandle:`（关窗时移除）；给场景挂 `_UISceneEventDeferringExtension`（`_firstResponderTrackingSelectionPath` 指向挂在宿主窗口上的 `UIViewController`）让按键/文本输入转到小窗 App；再 hook `SBKeyboardFocusCoordinator` 与 `SpringBoard` 的 keyboard focus update，触摸我们自己的宿主窗口时返回 NO，键盘焦点不会被抢回 SpringBoard。拿不到场景句柄/场景视图时自动回退旧的 presenter 方案（回退模式下旧键盘缩放仍可用）。原生场景视图下 `kbHostHook` 不再缩放键盘宿主视图（键盘已经由 App 场景托管），避免把小窗里键盘弄变形。
+> ② **「应用都没转它也反转」修好**：3.0.5–3.1.0 的 `readOrientation()` 用 `UIDevice` 物理方向兜底，只要手机斜过来（哪怕前台 App 锁竖屏、系统根本没转）就跟着转。3.2.0 **彻底去掉 UIDevice 物理方向**：只看宿主窗口坐标系屏幕尺寸（`physScreen()` 是否已是 844×390）、`UIApplication.activeInterfaceOrientation`、前台 App 场景方向；窗口坐标系是竖屏时，只有系统界面或前台 App 明确已经横屏（3/4）才旋转 stage，手机单纯物理倾斜保持竖屏不动。日志改为 `orientation sources: coord WxH, ui X, front Y`。
+> ③ **侧边小白条更好滑出来**：可见白色胶囊 **10×58pt**，外层透明触摸区扩大到 **26×86pt** 并贴住屏幕边缘（上下各多留 14pt 好按），往屏幕里滑 **12pt**（且比上下偏移更明显）就展开应用面板（原来 24pt）。
+> ④ **小窗打开应用后更多地方能点到**：四边缩放热区从 24pt 收窄到 **14pt**（不再挡住返回键等边缘控件）；白边平时 **4pt**、按住加粗到 **9pt**；方向层点击手势 `cancelsTouchesInView = false` 且 `delaysTouchesBegan/Ended = false`（菜单没展开时不延迟、不取消 App 的点击）；顶部三点热区 **72×32pt**。
+> ⑤ **三点长按 0.3 秒就能移动**：`UILongPressGestureRecognizer` 的 `minimumPressDuration` 0.16→**0.3**、`allowableMovement` 12→**40**，按住三个点 0.3 秒即可拖动窗口。
+> **3.1.0 修复版**：**横一下出现黑色大块 + 切 App / 滑任务卡片小窗黑一下 + 缩放更好按 + 固定一个源链接** ——
 > ① **系统旋转时先暂停整套悬浮层，不再和系统旋转动画抢窗口**。以前每 0.25s 检测到方向/窗口尺寸变化就立刻 `normalizeHost` + 旋转 `stage` + 重排小窗，正好撞上 SpringBoard 的旋转动画（0.4~0.5s），系统把我们那个全屏透明宿主窗口的快照渲染成一整块黑色并卡在动画中间（截图里的黑色大菱形）。现在检测到窗口场景尺寸从 `390x844` 变 `844x390`（或反过来）、或系统界面方向变化时：**先把宿主窗口藏起来、整套重排暂停 900ms**，等系统转完再一次性重排并显示；纯物理方向变化（锁竖屏 App，系统没转）只需方向读数稳定 300ms 后直接旋转 stage。另外宿主窗口强制 `opaque = NO` + layer 透明，旋转快照里不再发黑。
 > ② **去掉小窗整体的阴影 / `shadowPath`**：`layoutWindow()` 原先把 `UIBezierPath` 的 `CGPath` 跨桥传给 `layer.setShadowPath_`，异常时会画出一块巨大的黑色多边形；现在不设整窗阴影（保留白色圆角卡片 + 白边）。
 > ③ **去掉全局无差别 deactivation 拦截**：`setDeactivationReasons:` hook 以前在取不到场景标识时把所有场景的 deactivation 都改成 0，旋转 / 切 App 时会把前台 App 和系统界面一起弄黑；现在只拦明确带托管 App bundle 标识的那一个场景，其余放行。
@@ -20,22 +26,22 @@
 > 3.0.1 是 3.0.0 的紧急修复版：全屏方向层 stage 会吞掉空白处触摸，给它加了触摸穿透；选择应用面板改成可滑动的图标网格；单击小白条打开面板。
 > 3.0.0 起是**彻底重写**：删掉了 2.0.0 里所有自创规则（左下角「↙」缩放圆钮、四档尺寸吸附、`edgeHang` 开关、图标按钮 ⤢/–/× 等），**只按 vivo OriginOS 官方小窗机制**做；并新增**横屏自动旋转**——手机横过来时整套悬浮界面（小白条、小窗、迷你小窗、选择面板、删除区、提示）跟着转成横屏重排，小窗里的 App 支持横屏也会跟着横过来。
 > 面向设备：iPhone 14（iPhone14,7）/ iOS 27.0（24A437），刘海屏 390×844pt，`only: "bar"`。
-> 当前版本：**3.1.0**（插件 id：`com.jinsb.floatwin`）。
-> 验证状态：脚本语法、压缩版语法、jinsb 源打包产物、模拟 SpringBoard 的逻辑测试（**3.1.0 共 404 项：系统旋转 → 宿主窗口先隐藏、过渡期间不重排、900ms 后恢复并一次性排成 844×390、旋转日志、宿主窗口 opaque=false、整窗无 shadow / shadowPath、托管场景切后台触发 shield 并在下一拍显示快照、白底遮挡层覆盖整个窗口、热区 24pt / 白边 3.5pt、未知设置对象 deactivation 放行、不再每秒无脑推 settings** + **3.0.9 内容等比缩放不变形（300×360 非等比窗口内容 scaleX = scaleY = 300/390、居中裁剪、横屏 counter 同样等比）、键盘放进小窗（390×291 键盘缩到小窗宽 −6 贴窗口底、随窗口移动 / 改宽重算、横屏 stage 旋转 +90° 时按屏幕坐标 [140,100,200,300] 定位、键盘高度 0 不缩放、关窗恢复 scale=1 与屏幕底部位置）** + **3.0.8 横屏窄窗口拖白边不再被判越界（173.7 宽连续拖到 193.7 / 350，松手仍是小窗）、高度顶满 355 再下拉 5pt 不误全屏、下拉 10pt 仍能正常全屏、自动收窄不写坏 rel.wr（保留 0.56）、横屏→竖屏恢复默认 218.4 宽、内容横竖形态切换保持 300×350 不缩成 300×79** + **3.0.7 左右拖只改宽（左右对称、上下不动）、上下拖只改高（上下对称、左右不动）、内容按宽高各自缩放铺满、自由高度通过 rel.hr 记住、竖向最小/最大与松手全屏/停顿全屏、按下白边加粗 6.5pt / 松手恢复 2.5pt、点菜单按钮执行 / 点其它任何地方回到三个点（含菜单展开时空白 hitTest 落到 stage）、FBScene 按标识匹配、无标识 deact 兜底、hostScene 标识匹配、RBS 失效重挂、只支持横屏 App 不请求竖屏 1** + vivo 机制全流程 + 方向角表 + **窗口坐标系已随系统横屏（844×390）时 stage 不旋转、原生横屏排版、counter 场景缓冲保持 390×844 只旋转内容** + 窗口坐标系仍竖屏时物理横屏旋转 stage ±90° + 场景 frame 切换 / 仅竖屏 App 按方向掩码不请求 + 方向来源日志 + 宿主被旋转/挪动/隐藏后自动修复 + `RBSAssertion` 获取/失效 + `setDeactivationReasons:`/`setForeground:` 拦截 + keep-alive + **三个按钮菜单点窗口内/窗口外均收起且不触发动作** + **半透明深色角落单列小面板（一行一个应用、24pt 图标、36pt 行高、152/168pt 宽、单击贴角 / 侧滑跟小白条）** + 最近使用分区 + 触摸穿透 + 直接侧滑拖选 + 打开别的 App 不关小窗 + 关掉插件隐藏宿主窗口）全部通过；**尚未真机验证**（横屏视觉方向、RBS/保活副作用需真机确认），第一次装请先备份手机。
+> 当前版本：**3.2.0**（插件 id：`com.jinsb.floatwin`）。
+> 验证状态：脚本语法、压缩版语法、jinsb 源打包产物、模拟 SpringBoard 的逻辑测试（**3.2.0 共 424 项：原生 SpringBoard 场景视图（`SBAppSceneView` / `SBAppSceneInnerView` 激活、可见、刷新、参考尺寸 390×844、`setSceneResizesHostedContext:YES`）、场景句柄加入 / 移出 `SBSceneManager` 前台集合、`_addReported/_removeReportedForegroundExternalApplicationSceneHandle:`、`_UISceneEventDeferringExtension` + `_firstResponderTrackingSelectionPath` + `sceneDidActivate:`、关窗 invalidate 场景 VC / 场景视图、键盘焦点 hook（宿主窗口返回 NO、别的窗口放行）、原生场景模式不碰键盘宿主视图、回退 presenter 模式旧键盘缩放仍正常、小白条 10×58 / 触摸区 26×86 / 滑 11pt 不开 13pt 开、四边热区 14pt / 白边 4→9pt、三点长按 0.3s / 40pt、方向层点击不取消不延迟触摸、物理倾斜而 App 未转保持竖屏、ui/front 明确横屏仍旋转 stage、方向来源日志 `coord WxH, ui X, front Y`** + **3.1.0 404 项：系统旋转 → 宿主窗口先隐藏、过渡期间不重排、900ms 后恢复并一次性排成 844×390、旋转日志、宿主窗口 opaque=false、整窗无 shadow / shadowPath、托管场景切后台触发 shield 并在下一拍显示快照、白底遮挡层覆盖整个窗口、热区 24pt / 白边 3.5pt、未知设置对象 deactivation 放行、不再每秒无脑推 settings** + **3.0.9 内容等比缩放不变形（300×360 非等比窗口内容 scaleX = scaleY = 300/390、居中裁剪、横屏 counter 同样等比）、键盘放进小窗（390×291 键盘缩到小窗宽 −6 贴窗口底、随窗口移动 / 改宽重算、横屏 stage 旋转 +90° 时按屏幕坐标 [140,100,200,300] 定位、键盘高度 0 不缩放、关窗恢复 scale=1 与屏幕底部位置）** + **3.0.8 横屏窄窗口拖白边不再被判越界（173.7 宽连续拖到 193.7 / 350，松手仍是小窗）、高度顶满 355 再下拉 5pt 不误全屏、下拉 10pt 仍能正常全屏、自动收窄不写坏 rel.wr（保留 0.56）、横屏→竖屏恢复默认 218.4 宽、内容横竖形态切换保持 300×350 不缩成 300×79** + **3.0.7 左右拖只改宽（左右对称、上下不动）、上下拖只改高（上下对称、左右不动）、内容按宽高各自缩放铺满、自由高度通过 rel.hr 记住、竖向最小/最大与松手全屏/停顿全屏、按下白边加粗 6.5pt / 松手恢复 2.5pt、点菜单按钮执行 / 点其它任何地方回到三个点（含菜单展开时空白 hitTest 落到 stage）、FBScene 按标识匹配、无标识 deact 兜底、hostScene 标识匹配、RBS 失效重挂、只支持横屏 App 不请求竖屏 1** + vivo 机制全流程 + 方向角表 + **窗口坐标系已随系统横屏（844×390）时 stage 不旋转、原生横屏排版、counter 场景缓冲保持 390×844 只旋转内容** + 窗口坐标系仍竖屏时物理横屏旋转 stage ±90° + 场景 frame 切换 / 仅竖屏 App 按方向掩码不请求 + 方向来源日志 + 宿主被旋转/挪动/隐藏后自动修复 + `RBSAssertion` 获取/失效 + `setDeactivationReasons:`/`setForeground:` 拦截 + keep-alive + **三个按钮菜单点窗口内/窗口外均收起且不触发动作** + **半透明深色角落单列小面板（一行一个应用、24pt 图标、36pt 行高、152/168pt 宽、单击贴角 / 侧滑跟小白条）** + 最近使用分区 + 触摸穿透 + 直接侧滑拖选 + 打开别的 App 不关小窗 + 关掉插件隐藏宿主窗口）全部通过；**尚未真机验证**（横屏视觉方向、RBS/保活副作用需真机确认），第一次装请先备份手机。
 
-## 交互（3.1.0 · 对照 vivo 官方小窗机制）
+## 交互（3.2.0 · 对照 vivo 官方小窗机制）
 
 | 操作 | 效果（vivo 机制） |
 |---|---|
-| 屏幕侧边的**白色小白条**（默认贴右，约 8×54pt） | 上下拖动移动位置，位置会记住 |
-| **按住小白条直接往屏幕里侧滑**（不用长按，往里滑 ≥24pt 面板就出现） | **vivo 侧边栏方式**：应用面板跟着手指出现（变暗、不滚动），继续滑到某个图标上会高亮；**松手即打开该 App 的小窗**；松在空白处取消并收起面板 |
+| 屏幕侧边的**白色小白条**（默认贴右，可见胶囊 10×58pt，外层透明触摸区 26×86pt 贴边，3.2.0） | 上下拖动移动位置，位置会记住 |
+| **按住小白条直接往屏幕里侧滑**（不用长按，往里滑 ≥12pt 面板就出现，3.2.0） | **vivo 侧边栏方式**：应用面板跟着手指出现（变暗、不滚动），继续滑到某个图标上会高亮；**松手即打开该 App 的小窗**；松在空白处取消并收起面板 |
 | **单击小白条** | 打开可滚动的应用面板（网格，竖屏 4 列 / 横屏 5 列），点图标打开小窗，点面板外空白或 × 关闭 |
 | 侧滑选择时手指接近网格上下边缘 | 网格自动滚动，方便选到下面的 App |
 | 屏幕空白处（没有小白条/小窗/面板的地方） | **触摸穿透**，照常点桌面和下面的 App |
-| 小窗**内容铺满圆角窗口**（白底、22pt 圆角），**四周一圈 3.5pt 白色细边**（放大 / 缩小都保留），顶部状态栏区域裁掉 | 真实运行中的 App 画面，无标题栏；可点、可滑、可打字；**按住白边时白边会加粗到 8pt 提示，松手恢复 3.5pt**（3.1.0）；**四边缩放热区 24pt，更好按**（3.1.0）；**内容始终按窗口宽度等比缩放，窗口被拖成非等比也不会把界面拉变形；窗口比内容高时上下留空、比内容矮时上下居中裁掉**（3.0.9） |
-| 在小窗里**点输入框打字** | **输入法（键盘）显示在小窗里**：键盘按小窗宽度等比缩放、贴在小窗底部内侧，跟着小窗移动 / 缩放 / 横屏换算位置；键盘收起或关窗后恢复全屏原位（3.0.9） |
+| 小窗**内容铺满圆角窗口**（白底、22pt 圆角），**四周一圈 4pt 白色细边**（放大 / 缩小都保留），顶部状态栏区域裁掉 | 真实运行中的 App 画面，无标题栏；可点、可滑、可打字；**按住白边时白边会加粗到 9pt 提示，松手恢复 4pt**（3.2.0）；**四边缩放热区 14pt**（3.2.0，不再挡住返回键等边缘控件）；**方向层点击手势不取消、不延迟触摸**（3.2.0）；**内容始终按窗口宽度等比缩放，窗口被拖成非等比也不会把界面拉变形；窗口比内容高时上下留空、比内容矮时上下居中裁掉**（3.0.9） |
+| 在小窗里**点输入框打字** | **输入法（键盘）真正显示在小窗里（3.2.0）**：改用 SpringBoard 原生场景视图承载 App + 场景句柄加入前台列表 + 事件延迟扩展 + 键盘焦点保护，InputUI 键盘作为场景的一部分画在小窗内容里（同 MilkyWay 原理）；拿不到场景视图时回退 3.0.9 的键盘等比缩放贴窗口底部方案 |
 | 小窗**顶部正中三个小点**（40×18pt **白底胶囊**、深色三点） | **点一下**展开三个白底胶囊按钮：**关闭**（红字）/ **放大** / **缩小**；再点小点或点窗口内容收起 |
-| **按住指示条拖动** | 自由移动小窗（限制在安全区） |
+| **按住三个点（0.3 秒）拖动** | 自由移动小窗（限制在安全区）；3.2.0 起长按 0.3 秒即可移动、允许 40pt 抖动 |
 | 拖到**底部**（靠近底部 190pt 内出现红色「松手关闭小窗」条，进入底部 90pt 内变亮）松手 | **关闭**小窗，App 回后台 |
 | 拖到**屏幕左 / 右边缘**松手 | **侧边挂起**：收成迷你小窗吸在那一边（恒开，没有开关） |
 | **迷你小窗**（54pt 白圆 + App 图标，贴边） | **单击 → 放大恢复**原大小小窗；**双击 → 全屏打开 App**；按住可拖动、松手自动吸到最近的左右边，位置会记住 |
@@ -52,9 +58,16 @@
 | 点三个小点展开「关闭 / 放大 / 缩小」 | **点任意非按钮处（窗口内容 / 白边 / 窗口外空白 / 桌面）只收起菜单、回到三个小点的样子**，不必强行选一个；点按钮才执行（3.0.7 方向层统一点击判定） |
 | 关掉 jinsb 里的插件总开关 | 清理全部悬浮 UI **并隐藏宿主窗口**，桌面和 App 照常滑动（3.0.2 修复） |
 
-小窗是真实运行中的 App 场景（`FBScene` 经 `uiPresentationManager` 托管），不是截图；默认把键盘焦点锁定给小窗 App（设置里可关）。
+小窗是真实运行中的 App 场景（3.2.0 起用 SpringBoard 自己的场景视图 `SBSceneHandle.newSceneViewController` 承载，键盘等外部场景一起显示；拿不到时回退 `uiPresentationManager` presenter），不是截图；默认把键盘焦点锁定给小窗 App（设置里可关）。
 
-## 3.0.0 → 3.1.0 的变化
+## 3.0.0 → 3.2.0 的变化
+
+**3.2.0 修复（键盘进小窗 + 应用没转不误转 + 小白条更好滑 + 更好点 + 三点 0.3 秒可移动）：**
+- **原生场景视图（键盘进小窗）**：`createNativeSceneView()` 通过 `SBSceneManager.existingSceneHandleForScene:` 拿场景句柄 → `newSceneViewController` → `vc.view`（`SBAppSceneView`）/ `vc._sceneView`（`SBAppSceneInnerView`）；设置参考尺寸、`setSceneResizesHostedContext:YES`、`setActive/setVisible`、`setOcclusionState:0`、`_updateReferenceSize:andOrientation:`、`setDisplayMode:4`、`_refresh`。`addHandleToSets()` / `removeHandleFromSets()` 把句柄加入 / 移出 `externalApplicationSceneHandles` / `externalForegroundApplicationSceneHandles`（含下划线 ivar 键）并调 `_addReported/_removeReportedForegroundExternalApplicationSceneHandle:`；`attachEventDeferring()` 给场景 `addExtension:_UISceneEventDeferringExtension`、`componentForExtension:ofClass:`、`setValue:forKey:@"_firstResponderTrackingSelectionPath"`（宿主窗口上的 `UIViewController`）、`sceneDidActivate:`；新增 `isOwnHostWindow()` 与两个键盘焦点 hook（`SBKeyboardFocusCoordinator -shouldAllowInteractionTrackingKeyboardFocusUpdateForWindow:`、`SpringBoard -_systemShellAllowsInteractionTrackingKeyboardFocusUpdateForWindow:`）；`teardownWindow()` 关窗时 `invalidate` 场景视图 / VC 并移除句柄。`attachScene()` 失败时回退 presenter，日志分别打印 `native scene view attached for ...` / `scene handle foreground registered for ...` / `presenter attached for ...` / `no scene handle for ...`。原生场景模式下 `kbHostHook` / `kbReposition` 跳过旧键盘缩放。
+- **方向只跟真实系统旋转**：`readOrientation()` 删除 UIDevice 物理方向；`coordLand`（宿主窗口坐标系 844×390）时取系统界面方向 3/4 → 前台场景方向 3/4 → 沿用当前横屏侧；坐标系竖屏时，系统界面或前台场景任一明确为 3/4 才旋转 stage，否则保持竖屏。`infoFor()` / `checkOrientation()` 同步调整；日志改为 `orientation sources: coord WxH, ui X, front Y`。
+- **小白条**：`HANDLE_W/H=10/58`、`HANDLE_HIT_W/H=26/86`、`HANDLE_PULL=12`；`ensureHandle()` 改成外层透明触摸区 `handleView` + 内层可见胶囊 `handlePill`（不拦截触摸）；`layoutHandle()` 按胶囊居中排触摸区。
+- **更好点**：`EDGE` 24→14、`RIM_W` 3.5→4、`RIM_W_ACTIVE` 8→9、`NAV_W/H=72/32`、`NAV_TOP=2`；`stageTap` 手势设 `cancelsTouchesInView=false`、`delaysTouchesBegan/Ended=false`；`win.nav.drag` 长按 0.3s、40pt。
+- **固定源链接不变**：`https://cdn.jsdelivr.net/gh/yifan147/ZZ/jinsb/repo.json`。
 
 **3.1.0 修复（横屏黑色大块 + 切 App 小窗黑一下 + 缩放更好按 + 固定源链接）：**
 - **旋转黑块根因**：SpringBoard 旋转时窗口场景整体旋转，`every(0.25)` 的方向巡检在动画中途就改 `host.frame/transform`、旋 `stage`、重排窗口，和系统旋转动画打架；同时宿主窗口未显式 `opaque = NO`，系统旋转快照把它当成不透明窗口画成整块黑色。**改法**：`checkOrientation()` 发现窗口场景尺寸变化（`390x844 ↔ 844x390`）或系统界面方向变化 → **隐藏宿主窗口 + `rotHoldUntil = now + 900ms` 暂停重排**；`normalizeHost()` / `maintainWindow()` / 窗口布局 / 键盘重贴 / `every(0.5)` 巡检在过渡期内全部跳过（`every(0.5)` 也不会把临时隐藏的窗口提前显示）；过渡结束一次性 `normalizeHost → applySceneOrientation → refreshSceneMetrics → layoutWindow → 显示宿主窗口`。锁竖屏 App 的纯物理横屏没有系统旋转动画，只需 300ms 方向稳定判定后直接旋转 stage。
@@ -105,7 +118,7 @@
   2. `UIApplication.activeInterfaceOrientation` 3/4 → 跟随系统当前界面方向；
   3. 前台 App 自己的 `FBScene` 方向（`clientSettings.interfaceOrientation` / `settings.interfaceOrientation`）3/4 → 跟随横屏画面（小窗里托管的 App 本身会被忽略，不代表整块屏幕方向）；
   4. 设备竖屏 1 → 竖屏；平放 / 未知 0/5 → 只要收到过有效方向就保持当前方向，不来回翻。
-- **方向排查日志**：三路读数变化时打印 `orientation sources: dev X, ui Y, front Z`；切换时打印 `orientation 3 landscape 844x390 (dev 4, ui 4, front 4)`，真机若方向仍不对，把这几行发我即可定位是哪一路读数的问题。
+- **方向排查日志（3.2.0 更新）**：读数变化时打印 `orientation sources: coord 390x844, ui 1, front 1`（窗口坐标系尺寸、系统界面方向、前台 App 场景方向）；不再打印设备物理方向。真机若方向仍不对，把这几行发我即可定位是哪一路读数的问题。
 - **选择面板重做**：`openPicker()` 的 overlay 和面板背景都改成完全透明（不再压暗屏幕，也不再用深色大卡片）；面板宽 244pt（横屏 236pt）、3 列、紧贴小白条所在一侧（`handleLeft` 决定左/右，距边 4pt），高度不够时在内部滚动；标题行「小窗应用」+ 小 ×。
 - **最近使用**：新增 `recentIds()` / `rememberRecent()`，每次成功打开小窗把 bundle id 记到插件偏好 `recent`（最多 8 个，`|` 分隔，跨重启保留），面板先画「最近使用」章节，再画「全部应用」（不含已出现在最近里的 App，所以每个 App 只出现一次）。没有最近记录时不显示「最近使用」标题。
 - 3.0.3 的全部内容保留：方向角表 3→+90°/4→−90°、counter 场景缓冲保持 390×844 并反向旋转显示、非 counter 场景 frame 切换、仅竖屏 App 按方向掩码不请求、宿主窗口自动修复 / stage 重挂、平放保持方向、`setDeactivationReasons:` / `setForeground:` 拦截、`RBSAssertion`、每约 900ms keep-alive、打开别的 App 不关窗。
@@ -157,20 +170,20 @@
 ```
 source.json                          源名称、描述、图标
 icon.png                             源图标
-tweaks/FloatWin/package.json         插件信息与设置项（v3.1.0）
+tweaks/FloatWin/package.json         插件信息与设置项（v3.2.0）
 tweaks/FloatWin/tweak.js             插件脚本源码（在 SpringBoard 里运行）
 tweaks/FloatWin/icon.png             插件图标
 public/                              打包好的源（多文件版，内嵌压缩脚本）
 ├── repo.json
 ├── icon.png
 ├── icons/com.jinsb.floatwin.png
-└── packages/com.jinsb.floatwin-3.1.0.json
+└── packages/com.jinsb.floatwin-3.2.0.json
 FloatWin-inline-repo.json            单文件内联源（内嵌压缩脚本）
 ```
 
 ## 已推送到 `yifan147/ZZ` 的 `jinsb/` 目录
 
-仓库里：`jinsb/repo.json`（压缩过的单文件内联源，3.1.0）、`jinsb/source.json`、`jinsb/tweaks/FloatWin/`（可读源码 + package.json）、`jinsb/README.md`。
+仓库里：`jinsb/repo.json`（压缩过的单文件内联源，3.2.0）、`jinsb/source.json`、`jinsb/tweaks/FloatWin/`（可读源码 + package.json）、`jinsb/README.md`。
 
 **固定源地址（3.1.0 起只用这一个，以后不换）：**
 
@@ -178,17 +191,17 @@ FloatWin-inline-repo.json            单文件内联源（内嵌压缩脚本）
 https://cdn.jsdelivr.net/gh/yifan147/ZZ/jinsb/repo.json
 ```
 
-> 以后每次更新都推到 `main` 的 `jinsb/repo.json`、并打新的版本标签（如 `3.1.1`，jsDelivr 的无版本地址会自动指向最新版本标签），同时调用 `purge.jsdelivr.net` 清缓存（发布时已校验在线内容）；jinsb 里**保留这一个源就行**，更新时点刷新；以后加别的插件也是往这个源的 `packages` 里加，不用新增源。
+> 以后每次更新都推到 `main` 的 `jinsb/repo.json`、并打新的版本标签（如 `3.2.0`，jsDelivr 的无版本地址会自动指向最新版本标签），同时调用 `purge.jsdelivr.net` 清缓存（发布时已校验在线内容）；jinsb 里**保留这一个源就行**，更新时点刷新；以后加别的插件也是往这个源的 `packages` 里加，不用新增源。
 > raw 备用（直连 main、不走 jsDelivr 缓存，网络能访问 GitHub raw 时可用）：`https://raw.githubusercontent.com/yifan147/ZZ/main/jinsb/repo.json`
 > 以前的 `@floatwin-*` 带 tag 地址（2.0.0 ~ 3.0.9b）都是旧内容，统一删掉换成上面这一个。
 
-## 升级步骤（3.0.9 → 3.1.0，或旧版直接升级）
+## 升级步骤（3.1.0 → 3.2.0，或旧版直接升级）
 
 1. 先备份（至少 iCloud / 电脑备份一次；本插件不写系统分区，但旧小窗可能还在屏幕上）。
-2. 在 jinsb 里删掉所有旧源（带 `@floatwin-2.0.0` ~ `@floatwin-3.0.9b` 的地址），`+` 添加固定源 `https://cdn.jsdelivr.net/gh/yifan147/ZZ/jinsb/repo.json` → 刷新，看到 **FloatWin 悬浮小窗 3.1.0**。这个地址以后一直不用换。
+2. 在 jinsb 里删掉所有旧源（带 `@floatwin-2.0.0` ~ `@floatwin-3.0.9b` 的地址），`+` 添加固定源 `https://cdn.jsdelivr.net/gh/yifan147/ZZ/jinsb/repo.json` → 刷新，看到 **FloatWin 悬浮小窗 3.2.0**。这个地址以后一直不用换。
 3. 安装 / 更新；确认设置里「启用 FloatWin 悬浮小窗」「横屏时跟随手机自动旋转」是开的。
 4. 回「日志」页点「注入」。如果旧版小窗/小白条还在屏幕上（旧脚本实例没退），先重启手机再注入一次最稳；旧版残留的 hook 只有重启/注销后才彻底清掉，建议这次直接重启一次再注入。
-5. 注入后日志应出现 `[FloatWin] 3.1.0 loaded on iPhone14,7 27.0`、`[FloatWin] stage ready`、`[FloatWin] host ready 390x844 (portrait 390x844)`、`[FloatWin] handle ready`、`[FloatWin] orientation sources: dev 1, ui 1, front 1`。
+5. 注入后日志应出现 `[FloatWin] 3.2.0 loaded on iPhone14,7 27.0`、`[FloatWin] stage ready`、`[FloatWin] host ready 390x844 (portrait 390x844)`、`[FloatWin] handle ready`、`[FloatWin] orientation sources: coord 390x844, ui 1, front 1`；打开小窗时应出现 `[FloatWin] native scene view attached for ... (SBAppSceneViewController)` 与 `[FloatWin] scene handle foreground registered for ...`（不出现 `no scene handle` / `presenter attached` 才是原生场景视图模式）。
 
 ## 使用步骤（真机）
 
