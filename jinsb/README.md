@@ -155,22 +155,22 @@ FloatWin-inline-repo.json            单文件内联源（内嵌压缩脚本）
 
 ## 已推送到 `yifan147/ZZ` 的 `jinsb/` 目录
 
-仓库里：`jinsb/repo.json`（压缩过的单文件内联源，3.0.9）、`jinsb/source.json`、`jinsb/tweaks/FloatWin/`（可读源码 + package.json）、`jinsb/README.md`。标签 **`floatwin-3.0.9`**。
+仓库里：`jinsb/repo.json`（压缩过的单文件内联源，3.0.9）、`jinsb/source.json`、`jinsb/tweaks/FloatWin/`（可读源码 + package.json）、`jinsb/README.md`。标签 **`floatwin-3.0.9b`**（第一次推送的 `floatwin-3.0.9` 被 jsDelivr 缓存了未压缩脚本，改用 `floatwin-3.0.9b` 保证拿到压缩版）。
 
 **源地址（推荐用带版本的，jsDelivr 立即生效）：**
 
 ```
-https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin-3.0.9/jinsb/repo.json
+https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin-3.0.9b/jinsb/repo.json
 ```
 
-> jsDelivr 对 `@main` 与被抓取过的旧 tag 地址有很长缓存且清不掉，所以每个版本用**全新 tag 名**；`@floatwin-2.0.0`、`@floatwin-3.0.0`、`@floatwin-3.0.1`、`@floatwin-3.0.2`、`@floatwin-3.0.3`、`@floatwin-3.0.4`、`@floatwin-3.0.5`、`@floatwin-3.0.6`、`@floatwin-3.0.7`、`@floatwin-3.0.8` 是旧版内容，别再添加。
+> jsDelivr 对 `@main` 与被抓取过的旧 tag 地址有很长缓存且清不掉，所以每个版本用**全新 tag 名**；`@floatwin-2.0.0`、`@floatwin-3.0.0`、`@floatwin-3.0.1`、`@floatwin-3.0.2`、`@floatwin-3.0.3`、`@floatwin-3.0.4`、`@floatwin-3.0.5`、`@floatwin-3.0.6`、`@floatwin-3.0.7`、`@floatwin-3.0.8` 是旧版内容，`@floatwin-3.0.9` 是同一版的缓存旧脚本，都别再添加。
 > `@main` 地址（可能滞后半天）：`https://cdn.jsdelivr.net/gh/yifan147/ZZ@main/jinsb/repo.json`
 > raw 备用：`https://raw.githubusercontent.com/yifan147/ZZ/main/jinsb/repo.json`
 
 ## 升级步骤（3.0.8 → 3.0.9，或旧版直接升级）
 
 1. 先备份（至少 iCloud / 电脑备份一次；本插件不写系统分区，但旧小窗可能还在屏幕上）。
-2. 在 jinsb 里删掉旧源（`@floatwin-2.0.0`、`@floatwin-3.0.0`、`@floatwin-3.0.1`、`@floatwin-3.0.2`、`@floatwin-3.0.3`、`@floatwin-3.0.4`、`@floatwin-3.0.5`、`@floatwin-3.0.6`、`@floatwin-3.0.7`、`@floatwin-3.0.8`），`+` 添加 `https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin-3.0.9/jinsb/repo.json` → 刷新，看到 **FloatWin 悬浮小窗 3.0.9**。
+2. 在 jinsb 里删掉旧源（`@floatwin-2.0.0`、`@floatwin-3.0.0`、`@floatwin-3.0.1`、`@floatwin-3.0.2`、`@floatwin-3.0.3`、`@floatwin-3.0.4`、`@floatwin-3.0.5`、`@floatwin-3.0.6`、`@floatwin-3.0.7`、`@floatwin-3.0.8`、`@floatwin-3.0.9`），`+` 添加 `https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin-3.0.9b/jinsb/repo.json` → 刷新，看到 **FloatWin 悬浮小窗 3.0.9**。
 3. 安装 / 更新；确认设置里「启用 FloatWin 悬浮小窗」「横屏时跟随手机自动旋转」是开的。
 4. 回「日志」页点「注入」。如果旧版小窗/小白条还在屏幕上（旧脚本实例没退），先重启手机再注入一次最稳；旧版残留的 hook 只有重启/注销后才彻底清掉，建议这次直接重启一次再注入。
 5. 注入后日志应出现 `[FloatWin] 3.0.9 loaded on iPhone14,7 27.0`、`[FloatWin] stage ready`、`[FloatWin] host ready 390x844 (portrait 390x844)`、`[FloatWin] handle ready`、`[FloatWin] orientation sources: dev 1, ui 1, front 1`。
