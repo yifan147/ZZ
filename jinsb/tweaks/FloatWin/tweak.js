@@ -111,6 +111,7 @@ var rotHidHost = false;   // 3.1.0：旋转过渡期间是不是我们把宿主�
 var ROT_HOLD_MS = 900;    // 系统旋转动画大概 0.4~0.5s，多等一会儿再重排，避免和动画打架
 var ifaceSeen = 0, ifaceSeenAt = 0; // 方向读数稳定判定（避免手机晃一下来回翻）
 var uiSeen = 0;           // 最近一次系统界面方向读数（用于提前发现系统旋转）
+var shieldFrontSeen = ""; // 0.25s 巡检用：最近一次前台 App（变化时尽快盖防黑屏快照）
 
 // ---------- 基础工具 ----------
 function C(name) { try { return cls(name); } catch (e) { return null; } }
@@ -2215,6 +2216,7 @@ function createWindow(bundle, scene) {
   stage.addSubview_(group);
   if (handleView) safe("handleFront", function () { stage.bringSubviewToFront_(handleView); });
   lastFrontSeen = frontAppBundle() || "";
+  shieldFrontSeen = lastFrontSeen;
   layoutWindow(win, [startX, startY, width, 0]);
   saveRel(win);
   lockKeyboard(win);
@@ -2856,6 +2858,12 @@ every(0.25, function () {
   checkOrientation();
   if (Date.now() < rotHoldUntil) return;
   normalizeHost();
+  // 3.1.0：前台 App 变化时尽快盖住防黑屏快照（不等 0.5s 维护循环；真正推场景仍在 maintainWindow）
+  if (win && !win.releasing && win.mode === "win") {
+    var fbn = frontAppBundle() || "";
+    if (fbn && shieldFrontSeen && fbn !== shieldFrontSeen && fbn !== win.bundle) requestShield(win, "app switch");
+    if (fbn) shieldFrontSeen = fbn;
+  }
 });
 every(0.5, function () {
   if (!active) return;
