@@ -1,20 +1,22 @@
-# jinsb 插件源（FloatWin 悬浮小窗）
+# jinsb 插件源（FloatWin 悬浮小窗 1.1.0）
 
 - **jinsb 源地址**：`https://cdn.jsdelivr.net/gh/yifan147/ZZ@main/jinsb/repo.json`
 - 备用地址：`https://raw.githubusercontent.com/yifan147/ZZ/main/jinsb/repo.json`
-- 插件：**FloatWin 悬浮小窗**（`com.jinsb.floatwin` 1.0.0，`only: bar`，即非 Duo 设备）
+- 插件：**FloatWin 悬浮小窗**（`com.jinsb.floatwin` 1.1.0，`only: bar`，即非 Duo 设备）
 
-在 jinsb 底部「源」→ 右上角 `+` → 粘贴上面地址 → 刷新 → 安装 → 打开开关 → 回日志页点「注入」。
+在 jinsb 底部「源」→ 右上角 `+` → 粘贴上面地址 → 刷新 → 安装或更新 → 回日志页点「注入」。
 
-## 用法
+## 用法（1.1.0）
 
-- 注入后屏幕右侧出现「小窗」按钮，点它选一个 App（不能是当前正在用的这个），App 以手机比例浮在左上角。
-- 点小窗顶部「•••」：关闭 / 放大 / 缩小；长按「•••」拖动窗口。
-- 设置项：启用开关、显示右侧按钮、键盘焦点锁定给小窗 App。
+- 屏幕侧边有一条**白色小白条**（默认贴右边，可在设置里换到左边）：直接上下拖动可移动它的位置；位置会记住（设置里的「小白条的位置」滑块同步）。
+- **长按小白条**（约 0.26 秒，小白条会稍微变宽）再**往屏幕里滑**，滑出约 30pt 就弹出选择面板；选一个 App（不能选当前正在用的这个），它就以手机比例的小窗浮在左上角。
+- 小窗顶部是**白色横条**，三个点「•••」在**顶部正中**：点一下弹出 关闭 / 放大 / 缩小；长按「•••」拖动可移动整个小窗。
+- 小窗**左下角**有一个白色圆形「↙」：**长按后往左下（外）拉变大，往右上（里）拉变小**（26%–93% 屏宽，连续调，底边保持不动）。
+- 设置项：启用开关、显示侧边小白条、小白条贴左侧、小白条位置滑块、键盘焦点锁定给小窗 App。
 
 ## 文件说明
 
 | 路径 | 说明 |
 |---|---|
-| `repo.json` | 单文件内联源（脚本、图标、prefs 都在里面），jinsb 直接读这个 |
-| `source.json` + `icon.png` + `tweaks/FloatWin/` | 可读源码（`tweak.js`），改完可用 jinsb 的 `tools/make_source.py --inline` 重新生成 `repo.json` |
+| `repo.json` | 单文件内联源（压缩脚本、图标、prefs 都在里面），jinsb 直接读这个 |
+| `source.json` + `icon.png` + `tweaks/FloatWin/` | 可读源码（`tweak.js`），改完可用 jinsb 的 `tools/make_source.py --inline` 重新生成 |

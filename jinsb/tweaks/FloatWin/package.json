@@ -1,17 +1,19 @@
 {
   "id": "com.jinsb.floatwin",
   "name": "FloatWin 悬浮小窗",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "yifan147",
   "section": "多任务",
   "only": "bar",
-  "description": "悬浮小窗：点屏幕右侧「小窗」按钮选一个 App，它以实时画面浮在当前 App 上方（按手机比例缩小显示，可触控）。小窗顶部「•••」点一下弹出 关闭 / 放大 / 缩小，长按「•••」可把窗口拖到任意位置。",
+  "description": "悬浮小窗：贴在屏幕侧边的小白条，拖动可换位置，长按往外滑出选择面板，选中的 App 以实时画面浮在当前 App 上方（手机比例、可触控）。小窗顶部中间白色「•••」点开是 关闭 / 放大 / 缩小，长按拖动可移动小窗；左下角「↙」长按往外拉变大、往里拉变小。",
   "prefs": [
     {"kind": "note", "title": "基本"},
     {"key": "enabled", "title": "启用 FloatWin 悬浮小窗", "kind": "switch", "default": true},
-    {"key": "showHandle", "title": "显示右侧「小窗」按钮", "kind": "switch", "default": true},
+    {"key": "showHandle", "title": "显示侧边小白条", "kind": "switch", "default": true},
+    {"key": "handleLeft", "title": "小白条贴在屏幕左侧（关闭则贴右侧）", "kind": "switch", "default": false},
+    {"key": "handleY", "title": "小白条的位置（0 顶部 / 50 中间 / 100 底部，拖动小白条也会自动更新）", "kind": "slider", "default": 50, "min": 0, "max": 100, "step": 1},
     {"kind": "note", "title": "输入"},
     {"key": "keyboard", "title": "键盘焦点锁定给小窗 App（要在小窗里打字时开）", "kind": "switch", "default": true},
-    {"kind": "note", "title": "用法：点屏幕右侧「小窗」按钮 → 选一个 App（不能选当前正在用的这个）→ 小窗出现在左上角。点小窗顶部「•••」弹出 关闭 / 放大 / 缩小；长按「•••」并拖动可移动小窗。重启或注销桌面后需重新打开 jinsb 注入。"}
+    {"kind": "note", "title": "用法：拖动屏幕侧边的小白条可以上下移动它；长按小白条后往屏幕里滑，会弹出选择面板，选一个 App（不能选当前正在用的这个）→ 小窗出现在左上角。小窗顶部中间「•••」点开是 关闭 / 放大 / 缩小，长按拖动可移动小窗；小窗左下角「↙」长按后往左下（外）拉变大、往右上（里）拉变小。重启或注销桌面后需重新打开 jinsb 注入。"}
   ]
 }
