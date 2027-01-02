@@ -1,8 +1,15 @@
-# FloatWin 悬浮小窗 3.3.1 · 完全按 vivo OriginOS 小窗机制 · jinsb 插件源
+# FloatWin 悬浮小窗 3.3.2 · 完全按 vivo OriginOS 小窗机制 · jinsb 插件源
 
 给 jinsb（iOS 27.0–27.2.1，Terminus 内核读写）用的**悬浮小窗**插件：贴在屏幕侧边的小白条直接往屏幕里侧滑就拉出应用面板，滑到图标上松手那个 App 就以**实时运行的真实画面**浮在当前 App 上方，按手机比例缩小显示，可触控、会刷新。
 
-> **3.3.1 自检修复版（本轮）：全面检查 bug、修逻辑漏洞、优化流程（交互与 3.3.0 完全一致）** ——
+> **3.3.2 关闭 jinsb 后继续运行版（本轮，交互与 3.3.1 完全一致）** ——
+> jinsb 的「**关闭 jinsb 后继续运行**」（设置页最下面一组，默认已开）本来就会把源脚本放进 **SpringBoard 自己的 JS 引擎**里跑，关掉 / 划掉 jinsb 后小窗仍在（直到 respring 或重启手机）；3.3.2 适配了这个驻留引擎，并把三个一直没存上的值真正修好：
+> ① **内部状态改存 `NSUserDefaults`**（键 `fw.*`）：小白条位置 `handleY`、最近应用 `recent`、迷你小窗位置 `miniY` / 侧边 `miniSide`。原来的 `setPref` 在驻留引擎里**不存在**（只有只读 `pref`），而 jinsb 内引擎的 `setPref` 又只认设置列表里的 key（`recent / miniY / miniSide` 不在列表里，一直被拒绝）——「记住位置 / 记住最近应用」以前其实没有保存成功，现在两种引擎都能真正存住。
+> ② **小白条位置**：jinsb 内引擎照常 `setPref("handleY")`（设置页滑杆跟着动），驻留引擎只写本地也能记住；设置页改 `handleY` 滑杆时以设置为准覆盖本地值，改别的设置不会把拖好的位置冲掉。
+> ③ **启动日志标注当前引擎**：`[FloatWin] 3.3.2 loaded on iPhone14,7 27.0 (stay: resident)` = 跑在 SpringBoard 里、关掉 jinsb 也在；`(stay: jinsb)` = 跑在 jinsb 里、需要 jinsb 保持运行。
+> ④ 其余引擎函数核对一致（`cls / hook / after / every / pref / onPrefs / onSwitch / log / device`；`whenGone` 在驻留引擎里是空函数，本来就只在 jinsb 退出清理时用，驻留模式不需要）。
+> ⑤ **怎么确保关掉 jinsb 还在**：jinsb 设置最下面一组打开「关闭 jinsb 后继续运行」（默认开）→ 重新注入一次；日志出现 `(stay: resident)` 即已驻留 SpringBoard。重启手机后想自动恢复，再开「保持插件运行」+「iPhone 重新启动后也继续」（需要后台刷新，会更耗电）。
+> **3.3.1 自检修复版（上一版）：全面检查 bug、修逻辑漏洞、优化流程（交互与 3.3.0 完全一致）** ——
 > ① **场景重挂 / 关窗统一清理**（`detachSceneView`）：旧场景的原生视图、场景 VC、presenter、`SBSceneManager` 前台句柄集合全部先注销 / invalidate / 移除，再挂新场景 —— 之前场景失效重建时旧 VC / 视图 / 句柄会留在窗口和系统前台集合里。场景句柄只探测一次，原生视图与前台注册共用；场景管理器列表缓存。
 > ② **维护循环用新设置算尺寸**：`keepSceneActive` / `pushForeground` 改写了场景设置后重新读一次 settings 再算显示尺寸 / 裁剪，不再用被改写前的旧 settings 算错一帧。
 > ③ **旋转结束不重复重排**：方向切换应用后同步 `lastPhys`，0.5s 维护循环不会把刚排好的界面再重排一遍、把刚重建的选择面板再关开一次。
@@ -43,10 +50,10 @@
 > 3.0.1 是 3.0.0 的紧急修复版：全屏方向层 stage 会吞掉空白处触摸，给它加了触摸穿透；选择应用面板改成可滑动的图标网格；单击小白条打开面板。
 > 3.0.0 起是**彻底重写**：删掉了 2.0.0 里所有自创规则（左下角「↙」缩放圆钮、四档尺寸吸附、`edgeHang` 开关、图标按钮 ⤢/–/× 等），**只按 vivo OriginOS 官方小窗机制**做；并新增**横屏自动旋转**——手机横过来时整套悬浮界面（小白条、小窗、迷你小窗、选择面板、删除区、提示）跟着转成横屏重排，小窗里的 App 支持横屏也会跟着横过来。
 > 面向设备：iPhone 14（iPhone14,7）/ iOS 27.0（24A437），刘海屏 390×844pt，`only: "bar"`。
-> 当前版本：**3.3.1**（插件 id：`com.jinsb.floatwin`）。
-> 验证状态：脚本语法、压缩版语法、jinsb 源打包产物、模拟 SpringBoard 的逻辑测试（**3.3.1 共 482 项：缺类查找 60s 缓存、锁屏 150ms 短缓存、应用列表 30s 过期、遮挡层续期（旧超时不提前收起 / 新超时收起）、面板条目手势名带索引且 `gesture.view()` 为 null 时也能打开对应 App、面板点按后 220ms 内不误触三点菜单 / 220ms 后正常展开、静态面板 → 小白条拖选切换、旋转重建面板后 `lastPhys` 同步 / 0.5s 维护循环不再重建面板、场景失效重挂（旧 VC / 内层 / 视图 invalidate、旧视图移出窗口、旧句柄注销并重新登记）、关窗注销前台句柄、停用清理拖动 / 胶囊 / 删除区 / 旋转过渡标记** + **3.3.0 共 445 项：`UIApplication.sharedApplication` 跨周期缓存、锁屏状态每周期只读一次、屏幕尺寸每周期只读一次、`setHidden` 稳定巡检零重复、拖动只移动位置只改 group frame（≤4 次）/ 改尺寸仍完整重排（≥5 次）、前台场景方向 450ms 节流、ui 已横屏跳过前台场景查询、快照 3.5s 节流 / 4s 后重截 / 低电量模式放宽到 9s、无关场景 `updateSettings` 不查锁屏、托管场景仍被挡回前台、空闲 320ms 内跳过方向巡检 / 320ms 后恢复、锁屏 tick 不读场景设置但仍隐藏浮层、解锁恢复** + **3.2.0 共 424 项：原生 SpringBoard 场景视图（`SBAppSceneView` / `SBAppSceneInnerView` 激活、可见、刷新、参考尺寸 390×844、`setSceneResizesHostedContext:YES`）、场景句柄加入 / 移出 `SBSceneManager` 前台集合、`_addReported/_removeReportedForegroundExternalApplicationSceneHandle:`、`_UISceneEventDeferringExtension` + `_firstResponderTrackingSelectionPath` + `sceneDidActivate:`、关窗 invalidate 场景 VC / 场景视图、键盘焦点 hook（宿主窗口返回 NO、别的窗口放行）、原生场景模式不碰键盘宿主视图、回退 presenter 模式旧键盘缩放仍正常、小白条 10×58 / 触摸区 26×86 / 滑 11pt 不开 13pt 开、四边热区 14pt / 白边 4→9pt、三点长按 0.3s / 40pt、方向层点击不取消不延迟触摸、物理倾斜而 App 未转保持竖屏、ui/front 明确横屏仍旋转 stage、方向来源日志 `coord WxH, ui X, front Y`** + **3.1.0 404 项：系统旋转 → 宿主窗口先隐藏、过渡期间不重排、900ms 后恢复并一次性排成 844×390、旋转日志、宿主窗口 opaque=false、整窗无 shadow / shadowPath、托管场景切后台触发 shield 并在下一拍显示快照、白底遮挡层覆盖整个窗口、热区 24pt / 白边 3.5pt、未知设置对象 deactivation 放行、不再每秒无脑推 settings** + **3.0.9 内容等比缩放不变形（300×360 非等比窗口内容 scaleX = scaleY = 300/390、居中裁剪、横屏 counter 同样等比）、键盘放进小窗（390×291 键盘缩到小窗宽 −6 贴窗口底、随窗口移动 / 改宽重算、横屏 stage 旋转 +90° 时按屏幕坐标 [140,100,200,300] 定位、键盘高度 0 不缩放、关窗恢复 scale=1 与屏幕底部位置）** + **3.0.8 横屏窄窗口拖白边不再被判越界（173.7 宽连续拖到 193.7 / 350，松手仍是小窗）、高度顶满 355 再下拉 5pt 不误全屏、下拉 10pt 仍能正常全屏、自动收窄不写坏 rel.wr（保留 0.56）、横屏→竖屏恢复默认 218.4 宽、内容横竖形态切换保持 300×350 不缩成 300×79** + **3.0.7 左右拖只改宽（左右对称、上下不动）、上下拖只改高（上下对称、左右不动）、内容按宽高各自缩放铺满、自由高度通过 rel.hr 记住、竖向最小/最大与松手全屏/停顿全屏、按下白边加粗 6.5pt / 松手恢复 2.5pt、点菜单按钮执行 / 点其它任何地方回到三个点（含菜单展开时空白 hitTest 落到 stage）、FBScene 按标识匹配、无标识 deact 兜底、hostScene 标识匹配、RBS 失效重挂、只支持横屏 App 不请求竖屏 1** + vivo 机制全流程 + 方向角表 + **窗口坐标系已随系统横屏（844×390）时 stage 不旋转、原生横屏排版、counter 场景缓冲保持 390×844 只旋转内容** + 窗口坐标系仍竖屏时物理横屏旋转 stage ±90° + 场景 frame 切换 / 仅竖屏 App 按方向掩码不请求 + 方向来源日志 + 宿主被旋转/挪动/隐藏后自动修复 + `RBSAssertion` 获取/失效 + `setDeactivationReasons:`/`setForeground:` 拦截 + keep-alive + **三个按钮菜单点窗口内/窗口外均收起且不触发动作** + **半透明深色角落单列小面板（一行一个应用、24pt 图标、36pt 行高、152/168pt 宽、单击贴角 / 侧滑跟小白条）** + 最近使用分区 + 触摸穿透 + 直接侧滑拖选 + 打开别的 App 不关小窗 + 关掉插件隐藏宿主窗口）全部通过；**尚未真机验证**（横屏视觉方向、RBS/保活副作用需真机确认），第一次装请先备份手机。
+> 当前版本：**3.3.2**（插件 id：`com.jinsb.floatwin`）。
+> 验证状态：脚本语法、压缩版语法、jinsb 源打包产物、模拟 SpringBoard 的逻辑测试（**3.3.2 共 494 项：驻留 SpringBoard 引擎（无 setPref）识别、启动日志 `stay: resident` / `stay: jinsb`、`handleY` 在驻留引擎下只写 `NSUserDefaults`（`fw.handleY`）不碰 `prefs`、`handlePrefRatio()` 从 defaults 读回、`recent` / `miniY` / `miniSide` 往返读写、设置页改 `handleY` 覆盖本地值、其它设置变化不覆盖拖好的位置、jinsb 内引擎 `saveHandlePos` 同时写 defaults + `setPref`、jinsb 内引擎 `recentIds()` 读 defaults、打开 App 记入 `fw.recent`、迷你小窗位置 / 贴边记入 `fw.miniY` / `fw.miniSide`** + **3.3.1 共 482 项：缺类查找 60s 缓存、锁屏 150ms 短缓存、应用列表 30s 过期、遮挡层续期（旧超时不提前收起 / 新超时收起）、面板条目手势名带索引且 `gesture.view()` 为 null 时也能打开对应 App、面板点按后 220ms 内不误触三点菜单 / 220ms 后正常展开、静态面板 → 小白条拖选切换、旋转重建面板后 `lastPhys` 同步 / 0.5s 维护循环不再重建面板、场景失效重挂（旧 VC / 内层 / 视图 invalidate、旧视图移出窗口、旧句柄注销并重新登记）、关窗注销前台句柄、停用清理拖动 / 胶囊 / 删除区 / 旋转过渡标记** + **3.3.0 共 445 项：`UIApplication.sharedApplication` 跨周期缓存、锁屏状态每周期只读一次、屏幕尺寸每周期只读一次、`setHidden` 稳定巡检零重复、拖动只移动位置只改 group frame（≤4 次）/ 改尺寸仍完整重排（≥5 次）、前台场景方向 450ms 节流、ui 已横屏跳过前台场景查询、快照 3.5s 节流 / 4s 后重截 / 低电量模式放宽到 9s、无关场景 `updateSettings` 不查锁屏、托管场景仍被挡回前台、空闲 320ms 内跳过方向巡检 / 320ms 后恢复、锁屏 tick 不读场景设置但仍隐藏浮层、解锁恢复** + **3.2.0 共 424 项：原生 SpringBoard 场景视图（`SBAppSceneView` / `SBAppSceneInnerView` 激活、可见、刷新、参考尺寸 390×844、`setSceneResizesHostedContext:YES`）、场景句柄加入 / 移出 `SBSceneManager` 前台集合、`_addReported/_removeReportedForegroundExternalApplicationSceneHandle:`、`_UISceneEventDeferringExtension` + `_firstResponderTrackingSelectionPath` + `sceneDidActivate:`、关窗 invalidate 场景 VC / 场景视图、键盘焦点 hook（宿主窗口返回 NO、别的窗口放行）、原生场景模式不碰键盘宿主视图、回退 presenter 模式旧键盘缩放仍正常、小白条 10×58 / 触摸区 26×86 / 滑 11pt 不开 13pt 开、四边热区 14pt / 白边 4→9pt、三点长按 0.3s / 40pt、方向层点击不取消不延迟触摸、物理倾斜而 App 未转保持竖屏、ui/front 明确横屏仍旋转 stage、方向来源日志 `coord WxH, ui X, front Y`** + **3.1.0 404 项：系统旋转 → 宿主窗口先隐藏、过渡期间不重排、900ms 后恢复并一次性排成 844×390、旋转日志、宿主窗口 opaque=false、整窗无 shadow / shadowPath、托管场景切后台触发 shield 并在下一拍显示快照、白底遮挡层覆盖整个窗口、热区 24pt / 白边 3.5pt、未知设置对象 deactivation 放行、不再每秒无脑推 settings** + **3.0.9 内容等比缩放不变形（300×360 非等比窗口内容 scaleX = scaleY = 300/390、居中裁剪、横屏 counter 同样等比）、键盘放进小窗（390×291 键盘缩到小窗宽 −6 贴窗口底、随窗口移动 / 改宽重算、横屏 stage 旋转 +90° 时按屏幕坐标 [140,100,200,300] 定位、键盘高度 0 不缩放、关窗恢复 scale=1 与屏幕底部位置）** + **3.0.8 横屏窄窗口拖白边不再被判越界（173.7 宽连续拖到 193.7 / 350，松手仍是小窗）、高度顶满 355 再下拉 5pt 不误全屏、下拉 10pt 仍能正常全屏、自动收窄不写坏 rel.wr（保留 0.56）、横屏→竖屏恢复默认 218.4 宽、内容横竖形态切换保持 300×350 不缩成 300×79** + **3.0.7 左右拖只改宽（左右对称、上下不动）、上下拖只改高（上下对称、左右不动）、内容按宽高各自缩放铺满、自由高度通过 rel.hr 记住、竖向最小/最大与松手全屏/停顿全屏、按下白边加粗 6.5pt / 松手恢复 2.5pt、点菜单按钮执行 / 点其它任何地方回到三个点（含菜单展开时空白 hitTest 落到 stage）、FBScene 按标识匹配、无标识 deact 兜底、hostScene 标识匹配、RBS 失效重挂、只支持横屏 App 不请求竖屏 1** + vivo 机制全流程 + 方向角表 + **窗口坐标系已随系统横屏（844×390）时 stage 不旋转、原生横屏排版、counter 场景缓冲保持 390×844 只旋转内容** + 窗口坐标系仍竖屏时物理横屏旋转 stage ±90° + 场景 frame 切换 / 仅竖屏 App 按方向掩码不请求 + 方向来源日志 + 宿主被旋转/挪动/隐藏后自动修复 + `RBSAssertion` 获取/失效 + `setDeactivationReasons:`/`setForeground:` 拦截 + keep-alive + **三个按钮菜单点窗口内/窗口外均收起且不触发动作** + **半透明深色角落单列小面板（一行一个应用、24pt 图标、36pt 行高、152/168pt 宽、单击贴角 / 侧滑跟小白条）** + 最近使用分区 + 触摸穿透 + 直接侧滑拖选 + 打开别的 App 不关小窗 + 关掉插件隐藏宿主窗口）全部通过；**尚未真机验证**（横屏视觉方向、RBS/保活副作用需真机确认），第一次装请先备份手机。
 
-## 交互（3.3.1 · 对照 vivo 官方小窗机制）
+## 交互（3.3.2 · 对照 vivo 官方小窗机制）
 
 | 操作 | 效果（vivo 机制） |
 |---|---|
@@ -77,7 +84,13 @@
 
 小窗是真实运行中的 App 场景（3.2.0 起用 SpringBoard 自己的场景视图 `SBSceneHandle.newSceneViewController` 承载，键盘等外部场景一起显示；拿不到时回退 `uiPresentationManager` presenter），不是截图；默认把键盘焦点锁定给小窗 App（设置里可关）。
 
-## 3.0.0 → 3.3.1 的变化
+## 3.0.0 → 3.3.2 的变化
+
+**3.3.2 关闭 jinsb 后继续运行（两种引擎兼容，不改交互）：**
+- **驻留引擎差异**：「关闭 jinsb 后继续运行」下脚本跑在 SpringBoard 的独立 JS 引擎（jinsb 的 `resident.js`）里，**没有 `setPref`**（只有只读 `pref`）；jinsb 内引擎的 `setPref` 只认设置列表（`package.json` 的 `prefs`）里的 key，`recent / miniY / miniSide` 一直被拒绝。3.3.2 新增 `storeGet / storeSet`：通过 `NSUserDefaults.standardUserDefaults` 的 `fw.<key>` 保存（驻留模式写 SpringBoard 的 defaults，jinsb 内模式写 jinsb 的 defaults；读不到再回退 `pref()` / 默认值）。
+- **改动的值**：`handleY`（小白条位置；jinsb 内引擎仍同步 `setPref`，设置页滑杆联动）、`recent`（最近应用）、`miniY` / `miniSide`（迷你小窗位置 / 贴边）。
+- **设置同步**：`syncHandleSetting()` 记录设置页 `handleY` 的基值，只有滑杆值真的变化时才覆盖本地值（改别的设置不会把拖好的小白条位置冲掉）；启动日志带引擎标记 `(stay: resident)` / `(stay: jinsb)`。
+- **源地址**：版本标签地址，当前 3.3.2：`https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin-3.3.2/jinsb/floatwin.json`。
 
 **3.3.1 自检修复（逻辑漏洞 + 流程优化，不改交互）：**
 - **场景生命周期**：新增 `detachSceneView()`（`attachScene()` 开头与 `teardownWindow()` 共用）：`unregisterSceneForeground()`（移出前台集合）→ 旧原生 `sceneInner` / `sceneVC` / `pview` invalidate → `removeView(pview)` → 清 `presenter / sceneVC / sceneInner / sceneHandle / sceneMgr / deferComp / _svRef`；`attachScene()` 复用同一次 `sceneHandleInfo()` 结果给 `createNativeSceneView()` 与 `registerSceneForeground()`；`sceneManagers()` 列表缓存。
@@ -205,39 +218,49 @@
 ```
 source.json                          源名称、描述、图标
 icon.png                             源图标
-tweaks/FloatWin/package.json         插件信息与设置项（v3.3.1）
+tweaks/FloatWin/package.json         插件信息与设置项（v3.3.2）
 tweaks/FloatWin/tweak.js             插件脚本源码（在 SpringBoard 里运行）
 tweaks/FloatWin/icon.png             插件图标
 public/                              打包好的源（多文件版，内嵌压缩脚本）
 ├── repo.json
 ├── icon.png
 ├── icons/com.jinsb.floatwin.png
-└── packages/com.jinsb.floatwin-3.3.1.json
+└── packages/com.jinsb.floatwin-3.3.2.json
 FloatWin-inline-repo.json            单文件内联源（内嵌压缩脚本）
 ```
 
 ## 已推送到 `yifan147/ZZ` 的 `jinsb/` 目录
 
-仓库里：`jinsb/floatwin.json`（压缩过的单文件内联源，当前入口，3.3.1；`repo.json` 为同内容兼容文件）、`jinsb/source.json`、`jinsb/tweaks/FloatWin/`（可读源码 + package.json）、`jinsb/README.md`。
+仓库里：`jinsb/floatwin.json`（压缩过的单文件内联源，当前入口，3.3.2；`repo.json` 为同内容兼容文件）、`jinsb/source.json`、`jinsb/tweaks/FloatWin/`（可读源码 + package.json）、`jinsb/README.md`。
 
-**当前源地址（3.3.1，只用这一个）：**
+**当前源地址（3.3.2，只用这一个）：**
 
 ```
-https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin-3.3.1/jinsb/floatwin.json
+https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin-3.3.2/jinsb/floatwin.json
 ```
 
-> 从 3.3.1 起改用**版本标签地址**：每版发布同时打 `3.3.1` 与 `floatwin-3.3.1` 两个标签，升级时把地址里的 `@floatwin-3.3.1` 换成新版本号即可。标签内容不可变、不会像分支地址那样被缓存卡在旧版——发布时已在 cdn / fastly / gcore / testingcf 四个节点逐一校验：返回 3.3.1，且内嵌脚本与压缩版逐字节一致（sha256 `09a2c7822d99…`，79573 字节）。
-> 为什么不再用 `@floatwin` 分支地址：3.3.0 时把固定入口定在 `.../ZZ@floatwin/jinsb/floatwin.json`，但 3.3.1 发布时实测 jsDelivr 对**分支别名**的解析缓存约 12 小时——purge 了文件、分支、仓库三级并等待后，四个节点仍返回 3.3.0；同一份文件改用标签路径 `@floatwin-3.3.1`，四个节点立刻都返回 3.3.1。`@floatwin` 分支地址在缓存过期后也会指向 3.3.1（最长滞后约 12 小时），但升级请直接用上面的标签地址。
+> 从 3.3.1 起用**版本标签地址**：每版发布同时打 `3.3.2` 与 `floatwin-3.3.2` 两个标签，升级时把地址里的 `@floatwin-3.3.2` 换成新版本号即可。标签内容不可变、不会像分支地址那样被缓存卡在旧版——发布时已在 cdn / fastly / gcore / testingcf 四个节点逐一校验：返回 3.3.2，且内嵌脚本与压缩版逐字节一致（sha256 `2b22d319ecb8…`，80644 字节）。
+> 为什么不用 `@floatwin` 分支地址：3.3.0 时把固定入口定在 `.../ZZ@floatwin/jinsb/floatwin.json`，但 3.3.1 发布时实测 jsDelivr 对**分支别名**的解析缓存约 12 小时——purge 了文件、分支、仓库三级并等待后，四个节点仍返回 3.3.0；同一份文件改用标签路径，四个节点立刻都是新版。`@floatwin` 分支地址在缓存过期后也会指向最新版（最长滞后约 12 小时），但升级请直接用上面的标签地址。
 > raw 备用（直连仓库文件、不走 jsDelivr 缓存，网络能访问 GitHub raw 时可用）：`https://raw.githubusercontent.com/yifan147/ZZ/floatwin/jinsb/floatwin.json`
 > 更早的 `@floatwin-*` 带 tag 地址（2.0.0 ~ 3.0.9b）、`/ZZ/jinsb/repo.json` 与 `@floatwin/jinsb/repo.json` 都是旧内容，统一删掉换成上面这一个。
 
-## 升级步骤（3.3.0 → 3.3.1，或旧版直接升级）
+## 升级步骤（3.3.1 → 3.3.2，或旧版直接升级）
 
 1. 先备份（至少 iCloud / 电脑备份一次；本插件不写系统分区，但旧小窗可能还在屏幕上）。
-2. 在 jinsb 里删掉所有旧源（`@floatwin-2.0.0` ~ `@floatwin-3.3.0` 的地址，以及 `/ZZ/jinsb/repo.json`、`@floatwin/jinsb/repo.json`、`@floatwin/jinsb/floatwin.json`），`+` 添加源 `https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin-3.3.1/jinsb/floatwin.json` → 刷新，看到 **FloatWin 悬浮小窗 3.3.1**。
+2. 在 jinsb 里删掉所有旧源（`@floatwin-2.0.0` ~ `@floatwin-3.3.1` 的地址，以及 `/ZZ/jinsb/repo.json`、`@floatwin/jinsb/repo.json`、`@floatwin/jinsb/floatwin.json`），`+` 添加源 `https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin-3.3.2/jinsb/floatwin.json` → 刷新，看到 **FloatWin 悬浮小窗 3.3.2**。
 3. 安装 / 更新；确认设置里「启用 FloatWin 悬浮小窗」「横屏时跟随手机自动旋转」是开的。
 4. 回「日志」页点「注入」。如果旧版小窗/小白条还在屏幕上（旧脚本实例没退），先重启手机再注入一次最稳；旧版残留的 hook 只有重启/注销后才彻底清掉，建议这次直接重启一次再注入。
-5. 注入后日志应出现 `[FloatWin] 3.3.1 loaded on iPhone14,7 27.0`、`[FloatWin] stage ready`、`[FloatWin] host ready 390x844 (portrait 390x844)`、`[FloatWin] handle ready`、`[FloatWin] orientation sources: coord 390x844, ui 1, front 1`；打开小窗时应出现 `[FloatWin] native scene view attached for ... (SBAppSceneViewController)` 与 `[FloatWin] scene handle foreground registered for ...`（不出现 `no scene handle` / `presenter attached` 才是原生场景视图模式）。
+5. 注入后日志应出现 `[FloatWin] 3.3.2 loaded on iPhone14,7 27.0 (stay: resident)`（或 `(stay: jinsb)`，见下方「关闭 jinsb 后继续运行」）、`[FloatWin] stage ready`、`[FloatWin] host ready 390x844 (portrait 390x844)`、`[FloatWin] handle ready`、`[FloatWin] orientation sources: coord 390x844, ui 1, front 1`；打开小窗时应出现 `[FloatWin] native scene view attached for ... (SBAppSceneViewController)` 与 `[FloatWin] scene handle foreground registered for ...`（不出现 `no scene handle` / `presenter attached` 才是原生场景视图模式）。
+
+## 关闭 jinsb 后继续运行（3.3.2）
+
+- **能**：jinsb 自带开关「**关闭 jinsb 后继续运行**」（设置页最下面一组，默认已开；源码 `rl_resident_wanted` 默认 YES）。它把脚本放进 SpringBoard 自己的 JS 引擎里运行，**关掉 / 从后台划掉 jinsb App 后小窗仍在**，直到 respring 或重启手机（这是 jinsb 的机制，不需要 jinsb 保持运行）。
+- **确认是否为驻留模式**：看注入后的第一条日志——`[FloatWin] 3.3.2 loaded on iPhone14,7 27.0 (stay: resident)` = 已驻留 SpringBoard（关掉 jinsb 也在）；`(stay: jinsb)` = 目前跑在 jinsb 里（关掉 jinsb 就没了）。若是后者：
+  1. 打开 jinsb → 设置最下面一组 → 打开「关闭 jinsb 后继续运行」→ 回到日志页重新点一次「注入」；
+  2. 如果日志里出现 `[STAY] script tweaks cannot live there without jinsb: ...` 或 `[STAY] FloatWin 悬浮小窗 did not start there: it runs in jinsb`，把那一行发我——前者是 jinsb 的驻留引擎在这台机器 / 这个系统版本上没建起来（与插件无关，先保持 jinsb 在后台即可），后者是脚本在驻留引擎里启动失败（我按那行继续修）。
+- **jinsb 也要重启后自动恢复**（可选，更耗电）：设置最下面一组打开「保持插件运行」+「iPhone 重新启动后也继续」（需要给 jinsb 开后台 App 刷新；低电量模式可能停掉它）。
+- **3.3.2 修好的东西**：驻留引擎里没有 `setPref`、jinsb 内引擎的 `setPref` 又不认 `recent / miniY / miniSide`，所以在 3.3.1 及以前「小白条位置（驻留模式下）/ 最近应用 / 迷你小窗位置」其实没保存成功。3.3.2 改存 `NSUserDefaults`（键 `fw.*`），两种引擎下都能记住（重启 respring 后仍在；卸载 jinsb 重装 App 才会清掉）。
+- **注意**：respring 之后（无论哪种模式）小窗都会消失，需要回 jinsb 重新注入一次（或者开上面「保持插件运行」让它自动恢复）。
 
 ## 使用步骤（真机）
 

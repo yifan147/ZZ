@@ -1,4 +1,17 @@
-// FloatWin 3.3.1 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
+// FloatWin 3.3.2 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
+//
+// 3.3.2（关闭 jinsb 后继续运行 / 两种引擎都可用；交互与 3.3.1 完全一致）：
+//   · jinsb 有两种跑脚本的引擎：jinsb 内引擎（脚本在 jinsb App 里跑，关掉 jinsb 就没了）和
+//     「关闭 jinsb 后继续运行」的驻留引擎（脚本跑在 SpringBoard 自己的 JS 里，关掉 / 划掉 jinsb 后小窗仍在，
+//     直到 respring 或重启）。两个引擎的函数基本一样，区别是：驻留引擎没有 setPref（只有只读 pref），
+//     且 jinsb 内引擎的 setPref 只认设置列表（package.json prefs）里的 key；
+//   · 因此把「最近应用 recent」「迷你小窗位置 miniY / 侧边 miniSide」的保存从 setPref 改为
+//     NSUserDefaults（键 fw.<key>，随所在进程），这两种引擎都能真正存住（之前这 3 个 key 不在设置列表里，
+//     jinsb 内引擎的 setPref 拒绝写入，一直没保存成功）；
+//   · 小白条位置 handleY：存进 NSUserDefaults 并照常 setPref（jinsb 内引擎的设置页滑杆同步）；驻留引擎没有
+//     setPref 也能记住位置；用户在设置页改滑杆时（onPrefs）以设置为准覆盖本地值；
+//   · 启动日志末尾标注当前引擎：`(stay: resident)` = 跑在 SpringBoard 里、关掉 jinsb 也在；
+//     `(stay: jinsb)` = 跑在 jinsb 里、需要 jinsb 保持运行。
 //
 // 3.3.1（全面逻辑自检 / 稳定性修复，交互与 3.3.0 完全一致）：
 //   · 场景重挂 / 关窗统一清理（detachSceneView）：旧场景的原生视图、场景 VC、presenter、前台句柄集合
@@ -98,7 +111,7 @@
 //
 // 脚本运行在 SpringBoard，重启 / respring 后失效，需要重新打开 jinsb 注入。
 
-var FW_VERSION = "3.3.1";
+var FW_VERSION = "3.3.2";
 var FW_ID = "com.jinsb.floatwin";
 var FW_PREFIX = "fw.";
 var GT_CLASS = "SBCaptureHardwareButton";
@@ -233,6 +246,30 @@ function Pbool(key, def) {
   var v = P(key, def);
   if (typeof v === "string") return v === "1" || v === "true" || v === "YES";
   return !!v;
+}
+// 3.3.2：本地存储（NSUserDefaults，键 fw.<key>）。
+// 驻留引擎（关闭 jinsb 后继续运行）里没有 setPref；jinsb 内引擎的 setPref 又只认设置列表里的 key。
+// 统一用 defaults 保存插件的内部状态（recent / miniY / miniSide / handleY），两种引擎都能存住。
+var residentEngine = (typeof setPref !== "function"); // 驻留引擎（脚本在 SpringBoard 里，无 setPref）
+var fwDefaults = null, fwDefaultsTried = false;
+function fwDefaultsObj() {
+  if (fwDefaultsTried) return fwDefaults;
+  fwDefaultsTried = true;
+  safe("fwDefaults", function () { var D = C("NSUserDefaults"); if (D) fwDefaults = D.standardUserDefaults(); });
+  return fwDefaults;
+}
+function storeGet(key) {
+  try {
+    var d = fwDefaultsObj(); if (!d) return null;
+    var v = d.objectForKey_("fw." + key);
+    if (v === null || v === undefined) return null;
+    var s = String(v);
+    return s === "" ? null : s;
+  } catch (e) { return null; }
+}
+function storeSet(key, value) {
+  try { var d = fwDefaultsObj(); if (d) d.setObject_forKey_(String(value), "fw." + key); } catch (e) {}
+  if (!fwDefaultsTried) fwDefaultsTried = true; // 取不到 defaults 也不反复尝试
 }
 function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
 function toArray(ns) {
@@ -990,9 +1027,16 @@ function bundleOfDisplay(display) {
 
 // ---------- 贴在屏幕侧边的「小白条」（vivo 侧边栏入口） ----------
 function handlePrefRatio() {
-  var v = Number(P("handleY", 50));
+  var sv = storeGet("handleY"); // 3.3.2：小白条位置存在本地（设置页滑杆的值在 onPrefs 时同步过来）
+  var v = Number(sv !== null ? sv : P("handleY", 50));
   if (!isFinite(v)) v = 50;
   return clamp(v / 100, 0, 1);
+}
+var lastPrefHandle = null;
+function syncHandleSetting() { // 3.3.2：设置页改了 handleY 滑杆 → 覆盖本地值（其它设置变化不影响本地拖动结果）
+  var hv = Number(P("handleY", 50)); if (!isFinite(hv)) return;
+  if (lastPrefHandle === null) { lastPrefHandle = hv; return; }
+  if (hv !== lastPrefHandle) { lastPrefHandle = hv; storeSet("handleY", hv); }
 }
 function handleBounds() {
   var ls = logicalSize(), ins = insets();
@@ -1062,7 +1106,10 @@ function layoutHandle() {
 }
 function saveHandlePos() {
   safe("saveHandleY", function () {
-    if (handleYRatio >= 0) setPref("handleY", Math.round(clamp(handleYRatio, 0, 1) * 100));
+    if (handleYRatio < 0) return;
+    var pct = Math.round(clamp(handleYRatio, 0, 1) * 100);
+    storeSet("handleY", pct); // 3.3.2：两种引擎都存本地
+    if (!residentEngine) setPref("handleY", pct); // jinsb 内引擎额外写设置（设置页滑杆同步）；驻留引擎没有 setPref
   });
 }
 // 小白条拖动（不用长按）：
@@ -1125,7 +1172,10 @@ function handleDragGesture(g) {
 //   · 可上下滑动；从侧边小白条直接侧滑出来的交互模式下，手指滑到哪一行松手就打开哪个 App。
 function recentIds() {
   var raw = "";
-  safe("recentRead", function () { raw = String(P("recent", "") || ""); });
+  safe("recentRead", function () {
+    var sv = storeGet("recent"); // 3.3.2：recent 不在设置列表里，setPref 写不进去，改存本地
+    raw = sv !== null ? sv : String(P("recent", "") || "");
+  });
   var out = [], seen = {};
   var parts = raw.split("|");
   for (var i = 0; i < parts.length && out.length < 8; i++) {
@@ -1141,7 +1191,7 @@ function rememberRecent(bundle) {
   var ids = recentIds().filter(function (x) { return x !== bundle; });
   ids.unshift(bundle);
   if (ids.length > 8) ids = ids.slice(0, 8);
-  safe("recentSave", function () { setPref("recent", ids.join("|")); });
+  safe("recentSave", function () { storeSet("recent", ids.join("|")); }); // 3.3.2：改存本地（两种引擎通用）
 }
 function pickerApps() {
   var all = allApps(), map = {};
@@ -2367,11 +2417,13 @@ function miniBounds() {
   return { w: ls[0], h: ls[1], topMin: topMin, topMax: topMax };
 }
 function initMiniSide() {
-  var v = Number(P("miniSide", -1));
+  var sv = storeGet("miniSide"); // 3.3.2：存本地（不在设置列表里，setPref 写不进去）
+  var v = Number(sv !== null ? sv : P("miniSide", -1));
   return (v === 0 || v === 1) ? v : -1;
 }
 function initMiniRatio() {
-  var v = Number(P("miniY", -1));
+  var sv = storeGet("miniY");
+  var v = Number(sv !== null ? sv : P("miniY", -1));
   if (!isFinite(v) || v < 0 || v > 100) return -1;
   return clamp(v / 100, 0, 1);
 }
@@ -2449,8 +2501,8 @@ function restoreWindow(w) {
 }
 function saveMiniPos(w) {
   safe("saveMini", function () {
-    setPref("miniY", Math.round(clamp(w.miniRatio, 0, 1) * 100));
-    setPref("miniSide", w.miniSide === 0 ? 0 : 1);
+    storeSet("miniY", Math.round(clamp(w.miniRatio, 0, 1) * 100)); // 3.3.2：改存本地（两种引擎通用）
+    storeSet("miniSide", w.miniSide === 0 ? 0 : 1);
   });
 }
 function miniDrag(g) {
@@ -3373,7 +3425,9 @@ onSwitch(function (on) {
   if (!switchOn) { disableAll(); return; }
   applyActive();
 });
+syncHandleSetting(); // 3.3.2：记录设置页 handleY 的初始值（之后的 onPrefs 只在该值变化时才覆盖本地）
 onPrefs(function () {
+  syncHandleSetting();
   if (!switchOn || !Pbool("enabled", true)) { if (active) disableAll(); return; }
   active = true;
   if (!ensureHost()) return;
@@ -3458,4 +3512,4 @@ safe("genOrient", function () {
   if (d && d.respondsToSelector_("beginGeneratingDeviceOrientationNotifications"))
     d.beginGeneratingDeviceOrientationNotifications();
 });
-log("[FloatWin] " + FW_VERSION + " loaded on " + device.model + " " + device.system);
+log("[FloatWin] " + FW_VERSION + " loaded on " + device.model + " " + device.system + (residentEngine ? " (stay: resident)" : " (stay: jinsb)"));
