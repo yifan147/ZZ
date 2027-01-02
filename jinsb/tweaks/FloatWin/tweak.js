@@ -1,4 +1,4 @@
-// FloatWin 3.0.5 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
+// FloatWin 3.0.6 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
 //
 // 原理：在 SpringBoard 里建一个触控穿透的宿主窗口（SBFTouchPassThroughWindow，windowLevel 2001），
 // 窗口里放一个 stage（方向层），所有悬浮界面（小白条、小窗、迷你小窗、选择面板、删除区、提示）都在 stage 的
@@ -32,7 +32,8 @@
 //       （3.0.5 起菜单展开后点窗口内外任意非按钮处即收起，不必非得选一个）
 //     · 拖到屏幕左/右边缘松手 → 侧边挂起成迷你小窗
 //     · 拖到屏幕底部删除区（出现红色「松手关闭小窗」）松手 → 关闭
-//     · 按住并拖动左 / 右 / 下边沿 → 等比缩放（右：左上固定；左：右上固定；下：顶部固定）
+//     · 按住并拖动窗口任意一条白边（左 / 右 / 上 / 下，不用长按）→ 白边立刻变粗作为反馈，
+//       以窗口中心为基准对称缩放（拖左边 → 左右一起变大；拖上/下边 → 上下一起变大），松手白边变回原粗细
 //     · 缩小到最小极限后继续往里拉 → 松手成迷你小窗
 //     · 放大到最大极限后继续往外拉 → 松手全屏；在最大极限继续往外拉并停顿一下 → 直接全屏
 //     · 关闭 / 放大(全屏) / 缩小(迷你) 三个按钮
@@ -44,7 +45,7 @@
 //
 // 脚本运行在 SpringBoard，重启 / respring 后失效，需要重新打开 jinsb 注入。
 
-var FW_VERSION = "3.0.5";
+var FW_VERSION = "3.0.6";
 var FW_ID = "com.jinsb.floatwin";
 var FW_PREFIX = "fw.";
 var GT_CLASS = "SBCaptureHardwareButton";
@@ -54,7 +55,8 @@ var DEFAULT_W_RATIO = 0.56;                 // 新开小窗宽度 = 逻辑屏宽
 var MIN_W_RATIO = 0.34, MAX_W_RATIO = 0.93; // 拖边沿缩放上下限（按逻辑屏宽）
 var OVER_PULL = 16;                         // 越过最小/最大极限多少 pt 生效
 var HOLD_PULL = 6, HOLD_FULL_MS = 600;      // 超过最大极限再拉多少 pt 并停顿多久 → 全屏
-var EDGE = 14;                              // 左/右/下边沿缩放热区厚度
+var EDGE = 16;                              // 四边缩放热区厚度（贴着白边，按住即缩放）
+var RIM_W = 2.5, RIM_W_ACTIVE = 6.5;        // 白边平时 2.5pt；按住白边调大小时加粗到 6.5pt，松手恢复
 var HANDLE_W = 8, HANDLE_H = 54, HANDLE_PULL = 24; // 侧边小白条；HANDLE_PULL = 往屏幕里滑多少 pt 出现应用面板
 var NAV_W = 66, NAV_H = 30, NAV_TOP = 4;    // 顶部指示条热区
 var NAV_PILL_W = 40, NAV_PILL_H = 18, DOT = 4, DOT_GAP = 4; // 指示条 + 三个小点
@@ -463,7 +465,10 @@ function checkOrientation() {
   if (delZone) { removeView(delZone); delZone = null; }
   delHot = false;
   handleDrag = null;
-  if (win) { win.drag = null; win.resize = null; win.resizeSeq = (win.resizeSeq || 0) + 1; }
+  if (win) {
+    if (win.resize) setRimWidth(win, false);
+    win.drag = null; win.resize = null; win.resizeSeq = (win.resizeSeq || 0) + 1;
+  }
   if (!stage) return false;
   applyStageGeometry();
   log("[FloatWin] orientation " + orientation.iface + " " + (orientation.land ? "landscape" : "portrait") + " " + orientation.w + "x" + orientation.h + (lastOrientSrc ? " (" + lastOrientSrc + ")" : ""));
@@ -577,7 +582,10 @@ function dispatchGesture(name, g) {
     if (gState(g) === 3) openPicker();
     return;
   }
-  if (name === FW_PREFIX + "win.edge") { edgeDrag(g); return; }
+  if (name === FW_PREFIX + "win.edgeL") { edgeDrag(g, "left"); return; }
+  if (name === FW_PREFIX + "win.edgeR") { edgeDrag(g, "right"); return; }
+  if (name === FW_PREFIX + "win.edgeT") { edgeDrag(g, "top"); return; }
+  if (name === FW_PREFIX + "win.edgeB") { edgeDrag(g, "bottom"); return; }
   if (name === FW_PREFIX + "win.nav.tap") {
     if (gState(g) === 3) {
       if (Date.now() - lastDragAt < 320) return;
@@ -1470,9 +1478,10 @@ function layoutWindow(w, frame, quiet, free) {
   setFrame(w.group, w.frame);
   setFrame(w.clip, [0, 0, width, totalH]);
   if (w.rim) setFrame(w.rim, [0, 0, width, totalH]);
-  if (w.edgeL) setFrame(w.edgeL, [0, 8, EDGE, Math.max(10, totalH - 16)]);
-  if (w.edgeR) setFrame(w.edgeR, [width - EDGE, 8, EDGE, Math.max(10, totalH - 16)]);
-  if (w.edgeB) setFrame(w.edgeB, [0, totalH - EDGE, width, EDGE]);
+  if (w.edgeL) setFrame(w.edgeL, [0, 0, EDGE, totalH]);
+  if (w.edgeR) setFrame(w.edgeR, [width - EDGE, 0, EDGE, totalH]);
+  if (w.edgeT) setFrame(w.edgeT, [EDGE, 0, Math.max(10, width - EDGE * 2), EDGE]);
+  if (w.edgeB) setFrame(w.edgeB, [EDGE, totalH - EDGE, Math.max(10, width - EDGE * 2), EDGE]);
   if (w.navCover) setFrame(w.navCover, [0, 0, width, totalH]);
   if (w.nav) setFrame(w.nav, [(width - NAV_W) / 2, NAV_TOP, NAV_W, NAV_H]);
   if (w.navPill) setFrame(w.navPill, [(NAV_W - NAV_PILL_W) / 2, (NAV_H - NAV_PILL_H) / 2, NAV_PILL_W, NAV_PILL_H]);
@@ -1816,18 +1825,18 @@ function createWindow(bundle, scene) {
     rim.setUserInteractionEnabled_(false);
     var rl = rim.layer();
     rl.setCornerRadius_(WIN_RADIUS);
-    rl.setBorderWidth_(2.5);
+    rl.setBorderWidth_(RIM_W);
     rl.setBorderColor_(white(0.96).CGColor());
     rim.setClipsToBounds_(true);
   });
 
-  // 左 / 右 / 下边沿热区：按住拖动等比缩放（tag 1 左 / 2 右 / 3 下）
-  var edgeL = plainView([0, 8, EDGE, Math.max(10, totalH - 16)], clearColor(), 0);
-  if (edgeL) { edgeL.setUserInteractionEnabled_(true); edgeL.setTag_(1); addGesture("UIPanGestureRecognizer", FW_PREFIX + "win.edge", edgeL); }
-  var edgeR = plainView([width - EDGE, 8, EDGE, Math.max(10, totalH - 16)], clearColor(), 0);
-  if (edgeR) { edgeR.setUserInteractionEnabled_(true); edgeR.setTag_(2); addGesture("UIPanGestureRecognizer", FW_PREFIX + "win.edge", edgeR); }
-  var edgeB = plainView([0, totalH - EDGE, width, EDGE], clearColor(), 0);
-  if (edgeB) { edgeB.setUserInteractionEnabled_(true); edgeB.setTag_(3); addGesture("UIPanGestureRecognizer", FW_PREFIX + "win.edge", edgeB); }
+  // 左 / 右 / 上 / 下四边白边热区（3.0.6）：按到白边立刻加粗并可直接拖动，不用长按；
+  // 用 minimumPressDuration = 0 的长按手势，按下即 began（白边变粗），移动即 changed（缩放），松手 ended（恢复）。
+  // 种类直接由手势名区分（不再依赖 gesture.view()，它在脚本桥里不可靠 → 3.0.5 之前拖边没反应的原因）。
+  var edgeL = edgeZone("win.edgeL", 1);
+  var edgeR = edgeZone("win.edgeR", 2);
+  var edgeT = edgeZone("win.edgeT", 4);
+  var edgeB = edgeZone("win.edgeB", 3);
 
   // 三个按钮展开时的窗口内透明遮罩：点窗口内容任意处（不是按钮）→ 收起菜单，不再要求必须选一个
   var navCover = plainView([0, 0, width, totalH], clearColor(), 0);
@@ -1877,6 +1886,7 @@ function createWindow(bundle, scene) {
   if (rim) group.addSubview_(rim);
   if (edgeL) group.addSubview_(edgeL);
   if (edgeR) group.addSubview_(edgeR);
+  if (edgeT) group.addSubview_(edgeT);
   if (edgeB) group.addSubview_(edgeB);
   if (navCover) group.addSubview_(navCover);
   if (nav) group.addSubview_(nav);
@@ -1887,7 +1897,7 @@ function createWindow(bundle, scene) {
   win = {
     bundle: bundle, scene: null, presenter: null, pview: null,
     group: group, clip: clip, rim: rim, box: box,
-    edgeL: edgeL, edgeR: edgeR, edgeB: edgeB,
+    edgeL: edgeL, edgeR: edgeR, edgeT: edgeT, edgeB: edgeB,
     nav: nav, navPill: navPill, dots: dots,
     btnClose: btnClose, btnFull: btnFull, btnMin: btnMin, navCover: navCover,
     frame: [startX, startY, width, 0],
@@ -2036,14 +2046,32 @@ function navDrag(g) {
   }
 }
 
-// ---------- 缩放：左/右/下边沿（拉过极限 → 迷你 / 全屏；最大极限停顿 → 全屏） ----------
+// ---------- 缩放：四边白边（按住即加粗，松手恢复；以中心对称缩放；拉过极限 → 迷你 / 全屏） ----------
+// 白边视觉反馈：按住白边时把边框加粗，松手 / 取消 / 退出时恢复原粗细
+function setRimWidth(w, active) {
+  if (!w || !w.rim) return;
+  safe("rimWidth", function () { w.rim.layer().setBorderWidth_(active ? RIM_W_ACTIVE : RIM_W); });
+}
+// 四边热区视图：透明、贴着白边；手势名就是方向（left/right/top/bottom），不依赖 gesture.view()
+function edgeZone(name, tag) {
+  var v = plainView([0, 0, EDGE, EDGE], clearColor(), 0);
+  if (!v) return null;
+  v.setUserInteractionEnabled_(true);
+  v.setTag_(tag);
+  addGesture("UILongPressGestureRecognizer", FW_PREFIX + name, v, function (g) {
+    g.setMinimumPressDuration_(0);   // 不用长按：按到白边立刻开始
+    g.setAllowableMovement_(10000);  // 之后随便拖
+  });
+  return v;
+}
 function resizeStart(w, kind, pt) {
   if (w.navOpen) closeNav(w);
   lastDragAt = Date.now();
   w.resize = {
-    kind: kind, pt: pt, frame: w.frame.slice(), raw: w.frame[2], over: "",
+    kind: kind, pt: pt, frame: w.frame.slice(), raw: w.frame[2], over: "", moved: false,
     holdSeq: 0, holdPending: false, relBefore: w.rel, seq: (w.resizeSeq = (w.resizeSeq || 0) + 1)
   };
+  setRimWidth(w, true);
   log("[FloatWin] resize start (" + kind + ") w=" + Math.round(w.frame[2]));
 }
 function resizeMove(w, p, st) {
@@ -2051,21 +2079,19 @@ function resizeMove(w, p, st) {
   if (!r) return;
   var fr = r.frame;
   var dx = p[0] - r.pt[0], dy = p[1] - r.pt[1];
+  if (Math.abs(dx) + Math.abs(dy) > 0.5) r.moved = true;
   var lim = widthLimits();
-  var nw, raw;
-  if (r.kind === "right") {
-    raw = fr[2] + dx;
-    nw = clamp(raw, lim.min, lim.max);
-    layoutWindow(w, [fr[0], fr[1], nw, 0], true);
-  } else if (r.kind === "left") {
-    raw = fr[2] - dx;
-    nw = clamp(raw, lim.min, lim.max);
-    layoutWindow(w, [fr[0] + (fr[2] - nw), fr[1], nw, 0], true);
-  } else { // bottom：往下拉变大，顶部不动
-    raw = fr[2] + dy * (fr[2] / Math.max(1, contentHeightFor(w, fr[2])));
-    nw = clamp(raw, lim.min, lim.max);
-    layoutWindow(w, [fr[0], fr[1], nw, 0], true);
-  }
+  var aspect = fr[2] / Math.max(1, fr[3]); // 宽高比（与内容一致）
+  var raw;
+  if (r.kind === "right") raw = fr[2] + 2 * dx;           // 往右拉 → 左右同时变大
+  else if (r.kind === "left") raw = fr[2] - 2 * dx;       // 往左拉 → 左右同时变大
+  else if (r.kind === "top") raw = fr[2] - 2 * dy * aspect;   // 往上拉 → 上下同时变大
+  else raw = fr[2] + 2 * dy * aspect;                     // 往下拉 → 上下同时变大
+  var nw = clamp(raw, lim.min, lim.max);
+  // 以窗口中心为基准对称缩放：中心不动，左右（或上下）一起扩张 / 收缩
+  var cx = fr[0] + fr[2] / 2, cy = fr[1] + fr[3] / 2;
+  var nh = nw / aspect;
+  layoutWindow(w, [cx - nw / 2, cy - nh / 2, nw, 0], true);
   r.raw = raw;
   var over = "";
   if (raw <= lim.min - OVER_PULL) over = "mini";
@@ -2084,6 +2110,7 @@ function resizeMove(w, p, st) {
           log("[FloatWin] held at max -> fullscreen");
           w.resize = null;
           w.resizeSeq++;
+          setRimWidth(w, false);
           fullscreenWindow(w, "holdMax");
         }
       });
@@ -2100,7 +2127,9 @@ function resizeEnd(w) {
   var over = r.over;
   w.resize = null;
   w.resizeSeq++;
+  setRimWidth(w, false);
   lastDragAt = Date.now();
+  if (!r.moved) { log("[FloatWin] edge pressed (no move)"); return; }
   if (over === "mini") {
     if (r.relBefore) w.rel = r.relBefore; // 迷你恢复时保持挂起前的大小/位置
     log("[FloatWin] resize past min -> mini");
@@ -2115,20 +2144,21 @@ function resizeEnd(w) {
   saveRel(w);
   log("[FloatWin] resized to " + Math.round(w.frame[2]) + "x" + Math.round(w.frame[3]) + " (" + r.kind + ")");
 }
-function edgeDrag(g) {
+function edgeDrag(g, kind) {
   var w = win;
   if (!w || w.releasing || w.mode !== "win") return;
+  if (!kind) return;
   var st = gState(g);
   if (st === 1) {
-    var v = safe("edgeView", function () { return g.view(); }, null);
-    var tag = Number(safe("edgeTag", function () { return v ? v.tag() : 0; }, 0));
-    var kind = tag === 1 ? "left" : (tag === 2 ? "right" : (tag === 3 ? "bottom" : null));
-    if (!kind) return;
-    resizeStart(w, kind, gPoint(g));
+    if (!w.resize) resizeStart(w, kind, gPoint(g));
     return;
   }
   if (st === 2 || st === 3) { if (w.resize) resizeMove(w, gPoint(g), st); return; }
-  if (st === 4 || st === 5) { w.resize = null; w.resizeSeq = (w.resizeSeq || 0) + 1; }
+  if (st === 4 || st === 5) {
+    // 手势取消 / 失败：清掉状态并把白边恢复原粗细
+    if (w.resize) { w.resize = null; w.resizeSeq = (w.resizeSeq || 0) + 1; }
+    setRimWidth(w, false);
+  }
 }
 
 // ---------- 键盘焦点（在小窗里打字） ----------
