@@ -1,15 +1,18 @@
-// FloatWin 3.0.0 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
+// FloatWin 3.0.1 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
 //
 // 原理：在 SpringBoard 里建一个触控穿透的宿主窗口（SBFTouchPassThroughWindow，windowLevel 2001），
 // 窗口里放一个 stage（方向层）：竖屏时就是普通全屏视图；横屏时把 stage 旋转 ±90°，
 // 所有悬浮界面（小白条、小窗、迷你小窗、选择面板、删除区、提示）都在 stage 的「逻辑屏幕坐标」里排版，
 // 所以横竖屏切换时只要换一下逻辑尺寸并重排，整套界面就跟着手机方向走。
+// 触摸穿透：stage 是全屏普通视图，会吞掉落在空白处的触摸（屏幕就点不动了）；
+// 所以 hook 宿主窗口（SBFTouchPassThroughWindow）的 hitTest：命中的是 stage 自身时返回 nil，触摸穿透到下面。
 // 小窗内容：把另一个 App 的 FBScene 通过 uiPresentationManager 的 presenter 托管进来，
 // 再按小窗宽度等比缩放（不改 App 的场景尺寸，画面真实可点、会刷新）。
 //
 // 交互（vivo OriginOS 小窗）：
 //   启动
-//     · 屏幕侧边「小白条」：上下拖动移动位置（记住）；长按后往屏幕里滑 → 选 App 打开小窗
+//     · 屏幕侧边「小白条」：上下拖动移动位置（记住）；单击（vivo 侧边栏入口）或长按后往屏幕里滑 → 选 App 打开小窗
+//     · 选择面板：可滑动的应用图标网格（不用翻页）
 //   小窗
 //     · 内容铺满圆角白底窗口（无标题栏）
 //     · 顶部正中三个小点（指示条）：按住拖动移动窗口；点按展开「关闭 / 放大 / 缩小」
@@ -27,7 +30,7 @@
 //
 // 脚本运行在 SpringBoard，重启 / respring 后失效，需要重新打开 jinsb 注入。
 
-var FW_VERSION = "3.0.0";
+var FW_VERSION = "3.0.1";
 var FW_ID = "com.jinsb.floatwin";
 var FW_PREFIX = "fw.";
 var GT_CLASS = "SBCaptureHardwareButton";
@@ -45,6 +48,7 @@ var NAV_BTN_W = 40, NAV_BTN_H = 28, NAV_BTN_GAP = 4, NAV_BTN_TOP = 5; // 关闭/
 var MINI = 54, MINI_ICON = 42, MINI_MARGIN = 4;
 var DEL_H = 90;                             // 底部删除区高度（从逻辑屏底往上）
 var DEL_WAKE = 190;                         // 窗口顶部拖到距屏底这么近就显示删除区
+var HOST_TAG = 7903311, STAGE_TAG = 7903312; // 触摸穿透 hook 用：标记宿主窗口与方向层
 
 var active = false;
 var switchOn = true;
@@ -248,6 +252,7 @@ function ensureStage() {
     if (!stage) return false;
     stage.setBackgroundColor_(clearColor());
     stage.setUserInteractionEnabled_(true);
+    safe("stageTag", function () { stage.setTag_(STAGE_TAG); });
     holder.addSubview_(stage);
     log("[FloatWin] stage ready");
   }
@@ -295,6 +300,7 @@ function ensureHost() {
     if (h.respondsToSelector_("setOverrideUserInterfaceStyle:")) h.setOverrideUserInterfaceStyle_(1);
     h.setBackgroundColor_(clearColor());
     h.setFrame_([0, 0, ps[2], ps[3]]);
+    safe("hostTag", function () { h.setTag_(HOST_TAG); });
     h.setHidden_(false);
     return true;
   }, false);
@@ -416,9 +422,30 @@ safe("gestureHook", function () {
     safe("gestureDispatch", function () { dispatchGesture(name, sender); });
   });
 });
+// 触摸穿透：stage 铺满整个逻辑屏，默认会把落在空白处的触摸算成命中自己 → 触摸被吞，整个屏幕点不动。
+// 宿主窗口（SBFTouchPassThroughWindow）本身的 hitTest 只穿透「命中的是窗口自己」的情况；
+// 这里再拦一层：如果 orig 命中的是 stage 本身（没落到任何控件上），返回 nil 让它穿透到下面的 App/桌面。
+// 只对主线程、每次触摸各窗口一次，开销很小。命中控件（小白条/小窗/面板等）时原样返回。
+safe("stageHitHook", function () {
+  hook("SBFTouchPassThroughWindow", "hitTest:withEvent:", function (self, orig, point, event) {
+    var hit = orig(point, event);
+    if (!hit) return hit;
+    try {
+      if (Number(self.tag()) === HOST_TAG) {
+        var ht = Number(hit.tag());
+        if (ht === STAGE_TAG || ht === HOST_TAG) return null; // 命中方向层空白（或窗口自己）→ 穿透
+      }
+    } catch (e) {}
+    return hit;
+  });
+});
 function dispatchGesture(name, g) {
   if (name === FW_PREFIX + "handle.pull") { handlePull(g); return; }
   if (name === FW_PREFIX + "handle.move") { handleMove(g); return; }
+  if (name === FW_PREFIX + "handle.tap") {
+    if (gState(g) === 3 && !handleArmed) openPicker();
+    return;
+  }
   if (name === FW_PREFIX + "win.edge") { edgeDrag(g); return; }
   if (name === FW_PREFIX + "win.nav.tap") {
     if (gState(g) === 3) {
@@ -618,6 +645,8 @@ function ensureHandle() {
       });
       // 直接拖动：上下移动小白条（不用等长按）
       addGesture("UIPanGestureRecognizer", FW_PREFIX + "handle.move", v);
+      // 单击：直接打开选择面板（vivo 侧边栏入口，比长按滑出省事）
+      addGesture("UITapGestureRecognizer", FW_PREFIX + "handle.tap", v);
       stage.addSubview_(v);
     });
     handleView = v;
@@ -739,22 +768,42 @@ function openPicker() {
     card.addSubview_(close);
   }
 
-  var footerY = cardH - 44;
-  var prev = roundButton(14, footerY, 34, "‹", 22);
-  if (prev) { addGesture("UITapGestureRecognizer", FW_PREFIX + "pick.prev", prev); card.addSubview_(prev); }
-  var next = roundButton(cardW - 48, footerY, 34, "›", 22);
-  if (next) { addGesture("UITapGestureRecognizer", FW_PREFIX + "pick.next", next); card.addSubview_(next); }
-  var pageLabel = label([60, footerY, cardW - 120, 34], "", 12, white(0.7), 1);
-  if (pageLabel) card.addSubview_(pageLabel);
+  // 应用列表：UIScrollView 纵向滚动网格（不用翻页），图标格子更大、手指直接滑
+  var gridTop = 46, gridH = Math.max(80, cardH - gridTop - 12);
+  var scroll = safe("pickScroll", function () {
+    var s = C("UIScrollView").alloc().initWithFrame_([0, gridTop, cardW, gridH]);
+    if (!s) return null;
+    s.setBackgroundColor_(clearColor());
+    s.setUserInteractionEnabled_(true);
+    s.setScrollEnabled_(true);
+    s.setShowsVerticalScrollIndicator_(true);
+    s.setAlwaysBounceVertical_(true);
+    s.setBounces_(true);
+    s.setDelaysContentTouches_(false);
+    card.addSubview_(s);
+    return s;
+  }, null);
+  if (!scroll) {
+    // 万一没有 UIScrollView：退回不滚动的网格（只显示第一屏）
+    scroll = safe("pickPlain", function () {
+      var s = C("UIView").alloc().initWithFrame_([0, gridTop, cardW, gridH]);
+      if (!s) return null;
+      s.setBackgroundColor_(clearColor());
+      s.setUserInteractionEnabled_(true);
+      s.setClipsToBounds_(true);
+      card.addSubview_(s);
+      return s;
+    }, null);
+  }
+  if (!scroll) return;
 
   picker = {
-    overlay: overlay, card: card, list: allApps(), page: 0, pages: 1,
-    cardX: cardX, cardY: cardY, cardW: cardW, cardH: cardH,
-    gridTop: 46, gridBottom: cardH - 54, cells: [], pageLabel: pageLabel,
-    cols: 4, rows: 5, perPage: 20
+    overlay: overlay, card: card, scroll: scroll, list: allApps(),
+    cardW: cardW, cardH: cardH, gridH: gridH, cols: 4, cells: []
   };
   stage.addSubview_(overlay);
-  fillPickerPage();
+  safe("pickFront", function () { stage.bringSubviewToFront_(overlay); });
+  fillPickerGrid();
   log("[FloatWin] picker opened (" + picker.list.length + " apps)");
 }
 function roundButton(x, y, size, text, fontSize) {
@@ -775,46 +824,40 @@ function closePicker() {
   removeView(picker.overlay);
   picker = null;
 }
-function fillPickerPage() {
+function fillPickerGrid() {
   var pk = picker;
   if (!pk) return;
   for (var i = 0; i < pk.cells.length; i++) removeView(pk.cells[i]);
   pk.cells = [];
   var n = pk.list.length;
-  var gridH = Math.max(80, pk.gridBottom - pk.gridTop);
-  pk.cols = pk.cardW >= 420 ? 5 : 4;
-  pk.rows = gridH >= 420 ? 5 : 4;
-  pk.perPage = pk.cols * pk.rows;
-  pk.pages = Math.max(1, Math.ceil(n / pk.perPage));
-  if (pk.page < 0) pk.page = 0;
-  if (pk.page >= pk.pages) pk.page = pk.pages - 1;
-  if (pk.pageLabel) safe("pageLabel", function () { pk.pageLabel.setText_((pk.page + 1) + " / " + pk.pages); });
-
   var padX = 10;
-  var cellW = (pk.cardW - padX * 2) / pk.cols;
-  var cellH = gridH / pk.rows;
-  var iconS = Math.max(26, Math.min(50, cellH - 22));
-  for (var k = 0; k < pk.perPage; k++) {
-    var idx = pk.page * pk.perPage + k;
-    if (idx >= n) break;
-    var app = pk.list[idx];
-    var col = k % pk.cols, row = Math.floor(k / pk.cols);
-    var cell = null;
-    (function (kIdx, appObj, c, r) {
+  var cols = pk.cardW >= 480 ? 5 : 4;
+  var cellW = (pk.cardW - padX * 2) / cols;
+  var cellH = Math.max(94, Math.min(118, cellW * 1.12));
+  var rows = Math.max(1, Math.ceil(n / cols));
+  var contentH = rows * cellH + 6;
+  pk.cols = cols;
+  safe("pickContent", function () {
+    if (pk.scroll.respondsToSelector_("setContentSize:")) pk.scroll.setContentSize_([pk.cardW, Math.max(contentH, pk.gridH)]);
+  });
+  var iconS = Math.max(42, Math.min(56, Math.round(cellW * 0.58)));
+  for (var k = 0; k < n; k++) {
+    (function (idx, appObj, c, r) {
+      var cell = null;
       safe("pickCell", function () {
-        cell = C("UIView").alloc().initWithFrame_([padX + c * cellW, pk.gridTop + r * cellH, cellW, cellH]);
+        cell = C("UIView").alloc().initWithFrame_([padX + c * cellW, r * cellH, cellW, cellH]);
         cell.setBackgroundColor_(clearColor());
         cell.setUserInteractionEnabled_(true);
-        cell.setTag_(kIdx);
+        cell.setTag_(idx);
         var ic = iconView(appObj.id, iconS);
-        if (ic) { setFrame(ic, [(cellW - iconS) / 2, Math.max(4, (cellH - iconS - 15) / 2), iconS, iconS]); cell.addSubview_(ic); }
-        var nm = label([2, cellH - 18, cellW - 4, 15], appObj.name, 11, white(0.9), 1);
+        if (ic) { setFrame(ic, [(cellW - iconS) / 2, 10 + Math.max(0, (cellH - 28 - iconS) / 2), iconS, iconS]); cell.addSubview_(ic); }
+        var nm = label([2, cellH - 22, cellW - 4, 16], appObj.name, 11.5, white(0.92), 1);
         if (nm) cell.addSubview_(nm);
         addGesture("UITapGestureRecognizer", FW_PREFIX + "pick.item", cell);
-        pk.card.addSubview_(cell);
+        pk.scroll.addSubview_(cell);
       });
       if (cell) pk.cells.push(cell);
-    })(k, app, col, row);
+    })(k, pk.list[k], k % cols, Math.floor(k / cols));
   }
 }
 function pickerGesture(action, g) {
@@ -826,23 +869,13 @@ function pickerGesture(action, g) {
     return;
   }
   if (action === "close") { if (st === 3) closePicker(); return; }
-  if (action === "prev") {
-    if (st !== 3) return;
-    if (pk.page > 0) { pk.page--; fillPickerPage(); }
-    return;
-  }
-  if (action === "next") {
-    if (st !== 3) return;
-    if (pk.page < pk.pages - 1) { pk.page++; fillPickerPage(); }
-    return;
-  }
   if (action === "item") {
     if (st !== 3) return;
     var v = safe("pickItemView", function () { return g.view(); }, null);
     if (!v) return;
     var idx = Number(safe("pickTag", function () { return v.tag(); }, -1));
     if (!(idx >= 0)) return;
-    var app = pk.list[pk.page * pk.perPage + idx];
+    var app = pk.list[idx];
     if (!app) return;
     closePicker();
     openWindow(app.id);

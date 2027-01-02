@@ -1,18 +1,20 @@
-# jinsb 插件源（FloatWin 悬浮小窗 3.0.0 · 完全按 vivo OriginOS 小窗机制 · 支持横屏）
+# jinsb 插件源（FloatWin 悬浮小窗 3.0.1 · 完全按 vivo OriginOS 小窗机制 · 支持横屏）
 
-- **jinsb 源地址（带版本，推荐）**：`https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin-3.0.0/jinsb/repo.json`
+- **jinsb 源地址（带版本，推荐）**：`https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin-3.0.1/jinsb/repo.json`
 - 跟随 main：`https://cdn.jsdelivr.net/gh/yifan147/ZZ@main/jinsb/repo.json`
 - 备用地址：`https://raw.githubusercontent.com/yifan147/ZZ/main/jinsb/repo.json`
-- 插件：**FloatWin 悬浮小窗**（`com.jinsb.floatwin` 3.0.0，`only: bar`，即非 Duo 设备）
+- 插件：**FloatWin 悬浮小窗**（`com.jinsb.floatwin` 3.0.1，`only: bar`，即非 Duo 设备）
 
-> jsDelivr 对 `@main` 与被抓取过的旧标签有很长缓存且清不掉，所以每个版本用**全新标签名**。请用 `@floatwin-3.0.0`；`@floatwin-2.0.0` 是旧版内容，别再添加。
+> jsDelivr 对 `@main` 与被抓取过的旧标签有很长缓存且清不掉，所以每个版本用**全新标签名**。请用 `@floatwin-3.0.1`；`@floatwin-2.0.0`、`@floatwin-3.0.0` 是旧版内容，别再添加。
+> **3.0.1 修复**：悬浮层空白处触摸穿透（3.0.0 装完屏幕点不动的问题）；选择应用面板换成可滑动图标网格（不用翻页）；单击小白条直接打开面板。
 
 在 jinsb 底部「源」→ 右上角 `+` → 粘贴上面地址 → 刷新 → 安装或更新 → 回日志页点「注入」。
 
-## 用法（3.0.0 · vivo OriginOS 小窗机制）
+## 用法（3.0.1 · vivo OriginOS 小窗机制）
 
 - 屏幕侧边白色**小白条**（默认贴右）：上下拖动可移动它（位置会记住）；设置里可换到左边。
-- **长按小白条 → 往屏幕里滑**：弹出选择面板，选一个 App（不能选当前前台 App），它就以实时画面浮在屏幕上。
+- **单击小白条**（或长按后往屏幕里滑）：弹出可滑动的应用图标网格，选一个 App（不能选当前前台 App），它就以实时画面浮在屏幕上。点面板外空白或 × 关闭。
+- 屏幕空白处（没有小白条/小窗/面板的地方）触摸穿透，照常操作桌面和下面的 App。
 - 小窗内容铺满圆角窗口（无标题栏）；顶部正中**三个小点**：
   - **点一下** → 展开三个白底胶囊按钮：**关闭**（红字）/ **放大**（全屏）/ **缩小**（迷你小窗）；再点小点或点窗口内容收起；
   - **按住它拖动** → 自由移动小窗；
@@ -32,7 +34,7 @@
 - 适配 iPhone 14（iPhone14,7）/ iOS 27.0（24A437），390×844pt 刘海屏，`only: "bar"`。
 - 尚未真机验证（特别是「让托管场景横屏」这一步）；第一次装请先备份手机，横屏异常时先关闭设置里的 `rotate`，把 `[FloatWin]` 开头的日志发出来。
 - 重启 / 注销桌面后需要重新打开 jinsb 注入；请留在 iOS 27.0，不要升级。
-- 预期日志：`[FloatWin] 3.0.0 loaded on iPhone14,7 27.0`、`[FloatWin] stage ready`、`[FloatWin] host ready 390x844 (portrait 390x844)`、`[FloatWin] handle ready`；横屏时 `[FloatWin] orientation 3 landscape 844x390`。
+- 预期日志：`[FloatWin] 3.0.1 loaded on iPhone14,7 27.0`、`[FloatWin] stage ready`、`[FloatWin] host ready 390x844 (portrait 390x844)`、`[FloatWin] handle ready`；横屏时 `[FloatWin] orientation 3 landscape 844x390`。
 
 ## 文件说明
 
