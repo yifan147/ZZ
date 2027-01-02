@@ -1,4 +1,4 @@
-// FloatWin 3.0.8 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
+// FloatWin 3.0.9 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
 //
 // 原理：在 SpringBoard 里建一个触控穿透的宿主窗口（SBFTouchPassThroughWindow，windowLevel 2001），
 // 窗口里放一个 stage（方向层），所有悬浮界面（小白条、小窗、迷你小窗、选择面板、删除区、提示）都在 stage 的
@@ -43,6 +43,8 @@
 //     · 缩小到最小极限后继续往里拉 → 松手成迷你小窗
 //     · 放大到最大极限后继续往外拉 → 松手全屏；在最大极限继续往外拉并停顿一下 → 直接全屏
 //     · 关闭 / 放大(全屏) / 缩小(迷你) 三个按钮
+//     · 3.0.9：App 画面始终按窗口宽度等比缩放（不再横向 / 纵向单独缩放，窗口拖成非等比后界面不会被拉变形；窗口比内容高时上下留空、比内容矮时上下居中裁掉）
+//     · 3.0.9：键盘（输入法）显示在小窗里——系统键盘宿主视图按小窗宽度等比缩放并贴到小窗底部内侧（跟着窗口移动 / 缩放），收起或关窗时恢复原位
 //   迷你小窗（贴边的小图标）
 //     · 单击 → 恢复小窗；双击 → 全屏；按住拖动 → 松手吸到最近的左右边（记住位置）
 //   方向
@@ -51,7 +53,7 @@
 //
 // 脚本运行在 SpringBoard，重启 / respring 后失效，需要重新打开 jinsb 注入。
 
-var FW_VERSION = "3.0.8";
+var FW_VERSION = "3.0.9";
 var FW_ID = "com.jinsb.floatwin";
 var FW_PREFIX = "fw.";
 var GT_CLASS = "SBCaptureHardwareButton";
@@ -1600,19 +1602,18 @@ function layoutWindow(w, frame, quiet, free) {
     setFrame(w.btnMin, [bx + (NAV_BTN_W + NAV_BTN_GAP) * 2, NAV_BTN_TOP, NAV_BTN_W, NAV_BTN_H]);
   }
 
-  // 内容：把 App 画面放进圆角窗口（3.0.7 起宽高可独立缩放，所以横向 / 纵向各自缩放铺满窗口）。
-  //   · 普通画面：裁掉顶部状态栏区域后铺满
-  //   · counter 横屏画面（竖屏缓冲里 App 自己转好的内容）：把缓冲整张反向旋转（3 → -90°、4 → +90°）再铺满
-  var scaleX = width / Math.max(1, w.dispW);
-  var scaleY = contentH / Math.max(1, w.dispH);
+  // 内容：始终按窗口宽度等比缩放（3.0.9）。3.0.7 起宽高分别用 scaleX / scaleY 铺满窗口，
+  // 窗口被拖成非等比后 App 界面就被横向/纵向拉变形（截图里字和图标都是横着摊开的）。
+  // 等比后：窗口比内容高 → 上下留空；窗口比内容矮 → 上下居中裁掉。
+  var scale = width / Math.max(1, w.dispW);
   safe("boxLayout", function () {
     var bw = Math.max(1, w.sceneSize[0]), bh = Math.max(1, w.sceneSize[1]);
     if (w.rot) {
       w.box.setBounds_([0, 0, bw, bh]);
-      w.box.setTransform_(w.rot === 90 ? [0, scaleY, -scaleX, 0, 0, 0] : [0, -scaleY, scaleX, 0, 0, 0]);
+      w.box.setTransform_(w.rot === 90 ? [0, scale, -scale, 0, 0, 0] : [0, -scale, scale, 0, 0, 0]);
     } else {
       w.box.setBounds_([0, w.crop, bw, Math.max(1, bh - w.crop)]);
-      w.box.setTransform_([scaleX, 0, 0, scaleY, 0, 0]);
+      w.box.setTransform_([scale, 0, 0, scale, 0, 0]);
     }
     w.box.setCenter_([width / 2, contentH / 2]);
   });
@@ -1624,6 +1625,7 @@ function layoutWindow(w, frame, quiet, free) {
     var path = BP.call("bezierPathWithRoundedRect:cornerRadius:", [0, 0, width, totalH], WIN_RADIUS);
     w.group.layer().setShadowPath_(path.CGPath());
   });
+  kbReposition(); // 3.0.9：窗口移动 / 缩放后，输入法（键盘）跟着贴到窗口底部
   if (sizeChanged && !quiet) log("[FloatWin] layout " + Math.round(width) + "x" + Math.round(totalH) + " at " + Math.round(x) + "," + Math.round(y));
 }
 
@@ -1677,6 +1679,7 @@ function closeNav(w) {
   if (!w || !w.navOpen) return;
   w.navOpen = false;
   if (w.navCover) setHidden(w.navCover, true);
+  kbRestore();
   if (navBlank) setHidden(navBlank, true);
   setHidden(w.nav, false);
   setHidden(w.btnClose, true);
@@ -2109,6 +2112,7 @@ function teardownWindow(w, keepForeground) {
   w.releasing = true;
   if (win === w) win = null;
   unlockKeyboard(w);
+  kbRestore(); // 3.0.9：小窗没了，输入法恢复原样
   closeNav(w);
   hideDelZone();
   if (w.mini) { removeView(w.mini); w.mini = null; }
@@ -2318,6 +2322,100 @@ function edgeDrag(g, kind) {
   }
 }
 
+// ---------- 输入法（键盘）显示在小窗里（3.0.9） ----------
+// 小窗里的 App 输入时，系统键盘（UIInputSetHostView）默认整条铺在屏幕底部、在小窗外面。
+// 这里把键盘宿主视图按「小窗宽度」等比缩放并贴到小窗底部内侧：键盘窗口的 content 仍然整幅渲染，
+// 只改它的 transform / center（不改 bounds），键盘内部布局和按键命中都不受影响（UIKit 会按 transform 换算触摸点）。
+var kbHost = null;        // 最近一次布局的键盘宿主视图（UIInputSetHostView）
+var kbInside = false;     // 当前是否已经缩放并贴在小窗里
+var kbLast = "";          // 上次应用的参数（窗口拖动时避免重复设置）
+var kbLastView = null;    // 上次应用的键盘视图（换了实例必须重新设置）
+var kbPlacedOnce = false;
+
+// 逻辑坐标（stage 内，小窗 frame 用的坐标系）→ 宿主窗口的屏幕坐标
+// （stage 以物理屏幕中心为轴旋转了 orientation.rot，物理屏幕尺寸 = physScreen()）
+function logicalPointToPhys(px, py) {
+  var ls = logicalSize(), ps = physScreen();
+  var t = rotationTransform(orientation.rot);
+  var ox = px - ls[0] / 2, oy = py - ls[1] / 2;
+  return [ps[2] / 2 + t[0] * ox + t[2] * oy, ps[3] / 2 + t[1] * ox + t[3] * oy];
+}
+// 小窗在屏幕坐标里的矩形（输入法窗口坐标 = 屏幕坐标）
+function physWindowRect(w) {
+  if (!w || !w.frame) return null;
+  var f = w.frame;
+  var a = logicalPointToPhys(f[0], f[1]);
+  var b = logicalPointToPhys(f[0] + f[2], f[1] + f[3]);
+  return [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.abs(b[0] - a[0]), Math.abs(b[1] - a[1])];
+}
+// 键盘当前尺寸（宽、高）。有些系统里 host 自身铺满整屏，真正的键盘是它里面最高的子视图。
+function kbMetricsOf(kv) {
+  var ps = physScreen();
+  var maxH = ps[3] * 0.75;
+  var b = toArray(kv.bounds());
+  if (!b || b.length < 4) return null;
+  var w = Number(b[2]) || 0, h = Number(b[3]) || 0;
+  if (!(w > 0) || !(h > 60)) return null;
+  if (h > maxH) {
+    var best = null;
+    safe("kbSubs", function () {
+      var subs = toArray(kv.subviews());
+      for (var i = 0; i < subs.length; i++) {
+        var sv = subs[i];
+        var sf = toArray(sv.frame());
+        if (!sf || sf.length < 4) continue;
+        var sh = Number(sf[3]) || 0, sw = Number(sf[2]) || 0;
+        if (sh > 60 && sh <= maxH && sw > 60 && (!best || sh > best[1])) best = [sw, sh];
+      }
+    });
+    if (!best) return null;
+    w = best[0]; h = best[1];
+  }
+  return [w, h];
+}
+function kbRestore() {
+  kbLast = "";
+  kbLastView = null;
+  if (!kbHost || !kbInside) { kbInside = false; return; }
+  kbInside = false;
+  var kv = kbHost, ps = physScreen();
+  var m = safe("kbRestoreM", function () { return kbMetricsOf(kv); }, null);
+  safe("kbRestore", function () {
+    kv.setTransform_([1, 0, 0, 1, 0, 0]);
+    if (m) kv.setCenter_([ps[2] / 2, ps[3] - m[1] / 2]); // 贴回屏幕底部
+  });
+  log("[FloatWin] keyboard restored");
+}
+function kbReposition() {
+  var kv = kbHost;
+  if (!kv) return;
+  var w = win;
+  var want = !!(active && switchOn && w && !w.releasing && w.mode === "win" && Pbool("keyboard", true) && stage && !isLockScreen());
+  var m = want ? safe("kbMetrics", function () { return kbMetricsOf(kv); }, null) : null;
+  if (!m) { if (kbInside) kbRestore(); return; }
+  var dst = physWindowRect(w);
+  if (!dst || !(dst[2] > 80) || !(dst[3] > 80)) return;
+  var kw = m[0], kh = m[1];
+  // 键盘宽度缩到小窗内侧（留 6pt 给白边），不大于原始尺寸
+  var s = Math.min(1, (dst[2] - 6) / kw);
+  if (!(s > 0.08)) s = 0.08;
+  var cx = dst[0] + dst[2] / 2;
+  var cy = dst[1] + dst[3] - 3 - (kh * s) / 2;
+  var key = Math.round(s * 1000) + "|" + Math.round(cx * 10) + "|" + Math.round(cy * 10);
+  if (kbInside && kbLastView === kv && key === kbLast) return;
+  kbLast = key;
+  kbLastView = kv;
+  kbInside = true;
+  safe("kbPlace", function () {
+    kv.setTransform_([s, 0, 0, s, 0, 0]);
+    kv.setCenter_([cx, cy]);
+  });
+  if (!kbPlacedOnce) {
+    kbPlacedOnce = true;
+    log("[FloatWin] keyboard placed in window " + Math.round(kw) + "x" + Math.round(kh) + " scale " + s.toFixed(2));
+  }
+}
+
 // ---------- 键盘焦点（在小窗里打字） ----------
 function lockKeyboard(w) {
   if (!w || !w.scene || w.keyboardLock || w.releasing) return;
@@ -2347,6 +2445,16 @@ function unlockKeyboard(w) {
   if (w && w.keyboardLock) safe("kbUnlock", function () { w.keyboardLock.invalidate(); });
   if (w) { w.keyboardLock = null; w.lockTries = 0; }
 }
+// 3.0.9：每次键盘宿主视图重新布局（弹出 / 换高度 / 候选栏 / emoji 面板 / 收起）时把键盘放进小窗
+safe("kbHostHook", function () {
+  if (!hook("UIInputSetHostView", "layoutSubviews", function (self, orig) {
+    var r = orig();
+    kbHost = self;
+    if (active && switchOn) kbReposition();
+    return r;
+  })) return;
+  log("[FloatWin] keyboard host hook ready");
+});
 
 // ---------- 系统 hook：防止系统把托管场景切后台（打开别的 App 时小窗保持不动） ----------
 // 注意：这里不再「系统把托管 App 拉到前台就自动关闭小窗」——之前那样做会导致打开别的 App 时小窗被误关。
@@ -2529,6 +2637,7 @@ function maintainWindow() {
   }
   if (Pbool("keyboard", true)) lockKeyboard(w);
   else if (w.keyboardLock) unlockKeyboard(w);
+  kbReposition(); // 3.0.9：输入法跟着小窗位置 / 大小
 }
 
 // ---------- 开关与生命周期 ----------
