@@ -1,4 +1,4 @@
-// FloatWin 3.0.9 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
+// FloatWin 3.1.0 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
 //
 // 原理：在 SpringBoard 里建一个触控穿透的宿主窗口（SBFTouchPassThroughWindow，windowLevel 2001），
 // 窗口里放一个 stage（方向层），所有悬浮界面（小白条、小窗、迷你小窗、选择面板、删除区、提示）都在 stage 的
@@ -45,6 +45,9 @@
 //     · 关闭 / 放大(全屏) / 缩小(迷你) 三个按钮
 //     · 3.0.9：App 画面始终按窗口宽度等比缩放（不再横向 / 纵向单独缩放，窗口拖成非等比后界面不会被拉变形；窗口比内容高时上下留空、比内容矮时上下居中裁掉）
 //     · 3.0.9：键盘（输入法）显示在小窗里——系统键盘宿主视图按小窗宽度等比缩放并贴到小窗底部内侧（跟着窗口移动 / 缩放），收起或关窗时恢复原位
+//     · 3.1.0：黑屏修复——① 系统旋转（窗口坐标系尺寸变化）时整套悬浮层暂停并隐藏宿主窗口，等系统转完再一次性重排，
+//       不再和旋转动画抢窗口；② 去掉窗口阴影 / shadowPath 与全局无差别 deactivation 拦截（它们会渲染出黑色大块 / 让别的场景黑一下）；
+//       ③ 切 App / 滑任务卡片 / 场景被系统暂停时用最近一帧画面盖住小窗，不再闪黑；④ 四边缩放热区加宽到 24pt、白边加粗，更好按。
 //   迷你小窗（贴边的小图标）
 //     · 单击 → 恢复小窗；双击 → 全屏；按住拖动 → 松手吸到最近的左右边（记住位置）
 //   方向
@@ -53,7 +56,7 @@
 //
 // 脚本运行在 SpringBoard，重启 / respring 后失效，需要重新打开 jinsb 注入。
 
-var FW_VERSION = "3.0.9";
+var FW_VERSION = "3.1.0";
 var FW_ID = "com.jinsb.floatwin";
 var FW_PREFIX = "fw.";
 var GT_CLASS = "SBCaptureHardwareButton";
@@ -63,8 +66,8 @@ var DEFAULT_W_RATIO = 0.56;                 // 新开小窗宽度 = 逻辑屏宽
 var MIN_W_RATIO = 0.34, MAX_W_RATIO = 0.93; // 拖边沿缩放上下限（按逻辑屏宽）
 var OVER_PULL = 16;                         // 越过最小/最大极限多少 pt 生效
 var HOLD_PULL = 6, HOLD_FULL_MS = 600;      // 超过最大极限再拉多少 pt 并停顿多久 → 全屏
-var EDGE = 16;                              // 四边缩放热区厚度（贴着白边，按住即缩放）
-var RIM_W = 2.5, RIM_W_ACTIVE = 6.5;        // 白边平时 2.5pt；按住白边调大小时加粗到 6.5pt，松手恢复
+var EDGE = 24;                              // 四边缩放热区厚度（3.1.0 从 16 加宽到 24，贴着白边，按住即缩放、更好按）
+var RIM_W = 3.5, RIM_W_ACTIVE = 8;          // 白边平时 3.5pt；按住白边调大小时加粗到 8pt，松手恢复
 var HANDLE_W = 8, HANDLE_H = 54, HANDLE_PULL = 24; // 侧边小白条；HANDLE_PULL = 往屏幕里滑多少 pt 出现应用面板
 var NAV_W = 66, NAV_H = 30, NAV_TOP = 4;    // 顶部指示条热区
 var NAV_PILL_W = 40, NAV_PILL_H = 18, DOT = 4, DOT_GAP = 4; // 指示条 + 三个小点
@@ -102,6 +105,12 @@ var delZone = null;
 var delHot = false;
 var lastDragAt = 0;
 var ownSceneUpdate = 0;   // >0：这次 updateSettings 是我们自己发的，hook 原样放行
+var physKey = "";         // 最近一次看到的窗口场景尺寸（"390x844" / "844x390"）
+var rotHoldUntil = 0;     // 3.1.0：系统旋转过渡保护截止时间（期间不碰窗口 / 不重排 / 不推场景）
+var rotHidHost = false;   // 3.1.0：旋转过渡期间是不是我们把宿主窗口临时藏起来了
+var ROT_HOLD_MS = 900;    // 系统旋转动画大概 0.4~0.5s，多等一会儿再重排，避免和动画打架
+var ifaceSeen = 0, ifaceSeenAt = 0; // 方向读数稳定判定（避免手机晃一下来回翻）
+var uiSeen = 0;           // 最近一次系统界面方向读数（用于提前发现系统旋转）
 
 // ---------- 基础工具 ----------
 function C(name) { try { return cls(name); } catch (e) { return null; } }
@@ -349,6 +358,7 @@ function applyStageGeometry() {
 // 一旦被动过，stage 里的整套界面就会跑到屏幕外（看起来就是「横屏后自动消失」）。每次巡检都把它掰回来。
 function normalizeHost() {
   if (!host) return false;
+  if (Date.now() < rotHoldUntil) return false; // 3.1.0：系统旋转动画期间不要改窗口 frame / transform
   var fixed = false;
   safe("hostNorm", function () {
     var ps = physScreen();
@@ -442,6 +452,15 @@ function ensureHost() {
     h.setWindowLevel_(2001);
     if (h.respondsToSelector_("setOverrideUserInterfaceStyle:")) h.setOverrideUserInterfaceStyle_(1);
     h.setBackgroundColor_(clearColor());
+    // 3.1.0：宿主窗口必须彻底透明（不透明窗口在系统旋转 / 切换器快照里会被画成一整块黑色）
+    if (h.respondsToSelector_("setOpaque:")) h.setOpaque_(false);
+    h.setClipsToBounds_(true);
+    safe("hostLayerClear", function () {
+      var ly = h.layer();
+      if (!ly) return;
+      if (ly.respondsToSelector_("setOpaque:")) ly.setOpaque_(false);
+      if (ly.respondsToSelector_("setBackgroundColor:")) ly.setBackgroundColor_(clearColor().CGColor());
+    });
     h.setFrame_([0, 0, ps[2], ps[3]]);
     safe("hostTag", function () { h.setTag_(HOST_TAG); });
     h.setHidden_(false);
@@ -466,14 +485,81 @@ function ensureHost() {
 }
 
 // ---------- 横竖屏切换 ----------
-function checkOrientation() {
+function physKeyNow() {
+  var ps = physScreen();
+  return Math.round(ps[2]) + "x" + Math.round(ps[3]);
+}
+// 3.1.0：系统旋转过渡保护
+//   SpringBoard 的窗口场景在横竖屏切换时会整体旋转（窗口坐标系 390x844 ↔ 844x390），旋转动画大约 0.4~0.5s。
+//   以前这里 0.25s 就检测到尺寸变化、立刻 normalizeHost + 旋转 stage + 重排小窗，正好和系统的旋转动画抢窗口，
+//   会被系统当成一张巨大的黑色快照卡片盖在屏幕上（横一下出黑色大块的直接原因）。
+//   现在：检测到窗口场景尺寸变化 → 暂停整套悬浮层（宿主窗口先藏起来）→ 等系统转完（ROT_HOLD_MS）→ 一次性重排并显示。
+//   纯物理方向变化（前台 App 锁竖屏、系统没转）不涉及系统动画，只做 300ms 稳定判定后直接旋转 stage。
+function checkOrientation(force) {
+  var now = Date.now();
+  var pk = physKeyNow();
+  var uiNow = uiInterfaceOrientation();
+  var settled = false;
+  var pkChanged = false;
+  if (pk !== physKey) {
+    if (physKey) {
+      rotHoldUntil = now + ROT_HOLD_MS;
+      if (host && !host.isHidden()) { setHostVisible(false); rotHidHost = true; }
+      log("[FloatWin] system rotation " + physKey + " -> " + pk + " (overlay paused)");
+    }
+    physKey = pk;
+    pkChanged = true;
+  } else if (uiNow && uiSeen && uiNow !== uiSeen) {
+    // 窗口场景尺寸还没变、但系统界面方向已经变了：同样提前进入过渡保护（更早避开旋转动画）
+    rotHoldUntil = now + ROT_HOLD_MS;
+    if (host && !host.isHidden()) { setHostVisible(false); rotHidHost = true; }
+    log("[FloatWin] interface rotation " + uiSeen + " -> " + uiNow + " (overlay paused)");
+  }
+  if (uiNow) uiSeen = uiNow;
+  if (now < rotHoldUntil) return false;
+  if (rotHidHost) {
+    rotHidHost = false;
+    settled = true;
+    if (active && switchOn) setHostVisible(true);
+    log("[FloatWin] system rotation settled");
+  }
   normalizeHost();
   ensureStageAttached();
   var iface = targetIface();
+  if (!orientationReady) {
+    orientation = infoFor(iface);
+    orientationReady = true;
+    ifaceSeen = iface; ifaceSeenAt = now;
+    uiSeen = uiInterfaceOrientation() || uiSeen;
+    applyStageGeometry();
+    return false;
+  }
+  if (iface !== ifaceSeen) { ifaceSeen = iface; ifaceSeenAt = now; }
+  if (!force && iface !== orientation.iface && now - ifaceSeenAt < 300) return false; // 方向读数稳定 300ms 再切
   var next = infoFor(iface);
   // 不只是 iface 变了要重排：窗口坐标系从竖屏变成横屏（或反过来）时，同理也要换 rot / 逻辑尺寸
   if (next.iface === orientation.iface && next.rot === orientation.rot &&
-      next.w === orientation.w && next.h === orientation.h) return false;
+      next.w === orientation.w && next.h === orientation.h) {
+    if (settled) {
+      // 刚结束系统旋转：方向可能没变（比如同一方向），把几何 / 窗口 / 面板重新对齐一次
+      var ps2 = physScreen();
+      lastPhys = ps2;
+      safe("hostResize", function () { if (holder) holder.setFrame_([0, 0, ps2[2], ps2[3]]); });
+      applyStageGeometry();
+      layoutHandle();
+      if (picker) { closePicker(); openPicker(); }
+      if (win) {
+        if (win.mode === "win") {
+          refreshSceneMetrics(win);
+          if (win.pview) setFrame(win.pview, [0, 0, win.sceneSize[0], win.sceneSize[1]]);
+          layoutWindow(win, frameFromRel(win), true);
+        } else {
+          layoutMini(win);
+        }
+      }
+    }
+    return false;
+  }
   orientation = next;
   if (toastView) { removeView(toastView); toastView = null; }
   if (delZone) { removeView(delZone); delZone = null; }
@@ -1592,6 +1678,8 @@ function layoutWindow(w, frame, quiet, free) {
   if (w.edgeT) setFrame(w.edgeT, [EDGE, 0, Math.max(10, width - EDGE * 2), EDGE]);
   if (w.edgeB) setFrame(w.edgeB, [EDGE, totalH - EDGE, Math.max(10, width - EDGE * 2), EDGE]);
   if (w.navCover) setFrame(w.navCover, [0, 0, width, totalH]);
+  if (w.shield) setFrame(w.shield, [0, 0, width, totalH]);
+  if (w.snap) setFrame(w.snap, [0, 0, width, totalH]);
   if (w.nav) setFrame(w.nav, [(width - NAV_W) / 2, NAV_TOP, NAV_W, NAV_H]);
   if (w.navPill) setFrame(w.navPill, [(NAV_W - NAV_PILL_W) / 2, (NAV_H - NAV_PILL_H) / 2, NAV_PILL_W, NAV_PILL_H]);
   if (w.btnClose && w.btnFull && w.btnMin) {
@@ -1619,14 +1707,74 @@ function layoutWindow(w, frame, quiet, free) {
   });
   if (w.pview) setFrame(w.pview, [0, 0, w.sceneSize[0], w.sceneSize[1]]);
 
-  safe("shadowPath", function () {
-    var BP = C("UIBezierPath");
-    if (!BP) return;
-    var path = BP.call("bezierPathWithRoundedRect:cornerRadius:", [0, 0, width, totalH], WIN_RADIUS);
-    w.group.layer().setShadowPath_(path.CGPath());
-  });
   kbReposition(); // 3.0.9：窗口移动 / 缩放后，输入法（键盘）跟着贴到窗口底部
   if (sizeChanged && !quiet) log("[FloatWin] layout " + Math.round(width) + "x" + Math.round(totalH) + " at " + Math.round(x) + "," + Math.round(y));
+}
+
+// ---------- 防黑屏：切 App / 滑任务卡片时用最近一帧正常画面盖住小窗（3.1.0） ----------
+function sceneHealthy(w) {
+  return safe("sceneHealthy", function () {
+    if (!w || !w.scene || w.releasing || w.mode !== "win") return false;
+    if (!w.scene.isValid()) return false;
+    var st = w.scene.settings();
+    if (!st) return false;
+    if (st.respondsToSelector_("isForeground") && !st.isForeground()) return false;
+    if (st.respondsToSelector_("isOccluded") && st.isOccluded()) return false;
+    if (st.respondsToSelector_("deactivationReasons") && Number(st.deactivationReasons()) !== 0) return false;
+    return true;
+  }, false);
+}
+// 定期给「当前正常画面」留一张快照（放在 shield 里，平时隐藏）。只在小窗健康、没在拖动缩放、没在旋转时截。
+function refreshSnap(w) {
+  if (!w || !w.clip || !w.shield || w.releasing || w.mode !== "win") return;
+  var now = Date.now();
+  if (now < rotHoldUntil || w.shieldOn || w.drag || w.resize || w.navOpen) return;
+  if (w.snapAt && now - w.snapAt < 800) return;
+  if (!sceneHealthy(w)) return;
+  w.snapAt = now;
+  var v = safe("snapCapture", function () { return w.clip.snapshotViewAfterScreenUpdates_(false); }, null);
+  if (!v) return;
+  safe("snapStyle", function () { v.setUserInteractionEnabled_(false); });
+  if (w.snap) removeView(w.snap);
+  w.snap = v;
+  safe("snapAdd", function () { w.shield.addSubview_(v); });
+  setFrame(v, [0, 0, w.frame[2], w.frame[3]]);
+}
+function hideShield(w) {
+  if (!w) return;
+  w.shieldOn = false;
+  w.shieldToken = "";
+  if (w.shield) setHidden(w.shield, true);
+  w.snapAt = 0; // 下次健康时重新截一帧
+}
+function showShield(w, why) {
+  if (!w || !w.shield || w.releasing || w.mode !== "win" || Date.now() < rotHoldUntil) return;
+  var now = Date.now();
+  if (w.shieldOn && now - (w.shieldAt || 0) < 300) return;
+  w.shieldOn = true;
+  w.shieldAt = now;
+  if (w.snap) setFrame(w.snap, [0, 0, w.frame[2], w.frame[3]]);
+  setHidden(w.shield, false);
+  if (!w.shieldLogged) { w.shieldLogged = true; log("[FloatWin] black frames covered during " + (why || "switch")); }
+  var token = now + "|" + (w.resizeSeq || 0);
+  w.shieldToken = token;
+  after(0.85, function () {
+    if (!w || w.releasing || w.shieldToken !== token || !w.shieldOn) return;
+    hideShield(w);
+  });
+}
+// hook 里（可能是系统任意时机）不要直接动 UI：立刻排到下一个主队列周期显示遮挡
+function requestShield(w, why) {
+  if (!w || !w.shield || w.releasing || w.mode !== "win") return;
+  w.needShield = why || "switch";
+  safe("reqShield", function () {
+    after(0, function () {
+      if (!w || w.releasing || !w.needShield) return;
+      var why2 = w.needShield;
+      w.needShield = "";
+      showShield(w, why2);
+    });
+  });
 }
 
 // ---------- 顶部指示条（三个小点）与 关闭 / 放大 / 缩小 按钮 ----------
@@ -1943,13 +2091,8 @@ function createWindow(bundle, scene) {
   if (!group) return;
   group.setBackgroundColor_(clearColor());
   group.setUserInteractionEnabled_(true);
-  safe("shadow", function () {
-    var layer = group.layer();
-    layer.setShadowColor_(rgba(0, 0, 0, 1).CGColor());
-    layer.setShadowOpacity_(0.30);
-    layer.setShadowRadius_(20);
-    layer.setShadowOffset_([0, 8]);
-  });
+  // 3.1.0：不再给整个小窗加阴影（原先 layer.shadowPath 传跨桥的 CGPath，异常时会在屏幕上渲染出黑色大块；
+  // 无 path 的离屏阴影对远程场景图层也不稳定）。界面靠白色圆角卡片 + 白边已经够清晰。
 
   // 内容区：白色圆角卡片，App 画面铺满（竖屏裁掉顶部状态栏区域）
   var clip = plainView([0, 0, width, totalH], white(0.98), WIN_RADIUS);
@@ -1960,6 +2103,15 @@ function createWindow(bundle, scene) {
   if (!box) return;
   box.setUserInteractionEnabled_(true);
   clip.addSubview_(box);
+
+  // 3.1.0：防黑屏遮挡层（在内容上面）：切 App / 滑任务卡片 / 场景被系统暂停时，
+  // 先把它显示出来（里面是最近一帧正常画面快照，没截到就是白底卡片），盖住场景变黑的那几百毫秒。
+  var shield = plainView([0, 0, width, totalH], white(0.98), 0);
+  if (shield) {
+    shield.setUserInteractionEnabled_(false);
+    setHidden(shield, true);
+    clip.addSubview_(shield);
+  }
 
   // 白色细边：沿窗口四周一圈白边（小窗放大 / 缩小都一直保留）
   var rim = null;
@@ -2038,7 +2190,7 @@ function createWindow(bundle, scene) {
 
   win = {
     bundle: bundle, scene: null, presenter: null, pview: null,
-    group: group, clip: clip, rim: rim, box: box,
+    group: group, clip: clip, rim: rim, box: box, shield: shield, snap: null, shieldOn: false, shieldAt: 0, shieldToken: "", snapAt: 0, shieldLogged: false,
     edgeL: edgeL, edgeR: edgeR, edgeT: edgeT, edgeB: edgeB,
     nav: nav, navPill: navPill, dots: dots,
     btnClose: btnClose, btnFull: btnFull, btnMin: btnMin, navCover: navCover,
@@ -2062,6 +2214,7 @@ function createWindow(bundle, scene) {
   }
   stage.addSubview_(group);
   if (handleView) safe("handleFront", function () { stage.bringSubviewToFront_(handleView); });
+  lastFrontSeen = frontAppBundle() || "";
   layoutWindow(win, [startX, startY, width, 0]);
   saveRel(win);
   lockKeyboard(win);
@@ -2389,6 +2542,7 @@ function kbRestore() {
 function kbReposition() {
   var kv = kbHost;
   if (!kv) return;
+  if (Date.now() < rotHoldUntil) return; // 3.1.0：系统旋转动画期间不要缩放键盘
   var w = win;
   var want = !!(active && switchOn && w && !w.releasing && w.mode === "win" && Pbool("keyboard", true) && stage && !isLockScreen());
   var m = want ? safe("kbMetrics", function () { return kbMetricsOf(kv); }, null) : null;
@@ -2477,9 +2631,12 @@ safe("sceneHook", function () {
       if (bg) w.forward = true;
       return copy;
     }, null);
-    if (patch && !(Date.now() - (w.bgBlockedAt || 0) < 3000)) {
-      w.bgBlockedAt = Date.now();
-      log("[FloatWin] blocked background update for " + w.bundle);
+    if (patch) {
+      requestShield(w, "background update");
+      if (!(Date.now() - (w.bgBlockedAt || 0) < 3000)) {
+        w.bgBlockedAt = Date.now();
+        log("[FloatWin] blocked background update for " + w.bundle);
+      }
     }
     return patch ? orig(patch) : orig();
   });
@@ -2514,14 +2671,10 @@ safe("settingsHook", function () {
     var w = win;
     if (Number(reasons) !== 0 && active && w && !w.releasing && w.bundle && !isLockScreen()) {
       var id = settingsIdentifier(self);
-      if (!id) {
-        if (!(Date.now() - (w.deactNoIdAt || 0) < 3000)) {
-          w.deactNoIdAt = Date.now();
-          log("[FloatWin] deactivation blocked (scene id unavailable) for " + w.bundle);
-        }
-        return orig(0);
-      }
-      if (id.indexOf(String(w.bundle)) >= 0) return orig(0);
+      // 3.1.0：取不到标识时不再无差别拦截（以前会把系统里所有场景的 deactivation 都改成 0，
+      // 旋转 / 切 App 时把前台 App 和系统界面一起弄黑）。现在只拦明确属于托管 App 的那一个场景；
+      // 拿不到标识时交给 FBScene hook + 周期 keepSceneActive 兜底。
+      if (id && id.indexOf(String(w.bundle)) >= 0) { requestShield(w, "deactivation"); return orig(0); }
     }
     return orig();
   });
@@ -2552,6 +2705,7 @@ safe("actStateHook", function () {
     if (!fg && active) {
       var w = win;
       if (w && !w.releasing && w.scene && !isLockScreen() && activationMatches(self, w)) {
+        requestShield(w, "foreground drop");
         if (!(Date.now() - (w.actBlockedAt || 0) < 3000)) {
           w.actBlockedAt = Date.now();
           log("[FloatWin] blocked foreground drop for " + w.bundle);
@@ -2596,6 +2750,7 @@ function resyncRelToFrame(w) {
 function maintainWindow() {
   var w = win;
   if (!w || w.releasing) return;
+  if (Date.now() < rotHoldUntil) return; // 3.1.0：系统旋转过渡期间不碰托管场景
   var valid = safe("sceneValid", function () { return !!(w.scene && w.scene.isValid()); }, false);
   if (!valid) {
     var replacement = sceneOf(w.bundle);
@@ -2606,13 +2761,19 @@ function maintainWindow() {
     }
     return;
   }
-  if (keepSceneActive(w.scene)) w.forward = true;
+  if (keepSceneActive(w.scene)) { w.forward = true; requestShield(w, "keep active"); }
   acquireAssertion(w); // 断言失效会自动重挂（3.0.7）
-  // 前台 App 刚切到别的 App：立刻把托管场景推回前台 / 清 deactivation / 清 occluded，不等 0.9s 节流
+  // 前台 App 刚切到别的 App：先盖住一帧正常画面，再把托管场景推回前台 / 清 deactivation / 清 occluded。
+  // 3.1.0：不再每 0.9s 无脑推一次 updateSettings（反复重置场景设置本身也会让画面闪一下），
+  // 只在场景真的不健康（keepSceneActive）或前台 App 变化时才推。
   var fb = frontAppBundle();
-  var frontChanged = (fb || "") !== lastFrontSeen;
+  var prevFront = lastFrontSeen;
+  var frontChanged = (fb || "") !== prevFront;
   if (frontChanged) lastFrontSeen = fb || "";
-  pushForeground(w, !!(frontChanged && fb && fb !== w.bundle));
+  if (frontChanged && prevFront) {
+    if (fb && fb !== w.bundle) requestShield(w, "app switch");
+    pushForeground(w, true);
+  }
   if (refreshSceneMetrics(w)) {
     if (w.pview) setFrame(w.pview, [0, 0, w.sceneSize[0], w.sceneSize[1]]);
     if (w.mode === "win" && !w.drag && !w.resize) {
@@ -2638,6 +2799,9 @@ function maintainWindow() {
   if (Pbool("keyboard", true)) lockKeyboard(w);
   else if (w.keyboardLock) unlockKeyboard(w);
   kbReposition(); // 3.0.9：输入法跟着小窗位置 / 大小
+  // 3.1.0：遮挡层超时兜底 + 定期缓存一帧正常画面
+  if (w.shieldOn && Date.now() - (w.shieldAt || 0) > 1500) hideShield(w);
+  refreshSnap(w);
 }
 
 // ---------- 开关与生命周期 ----------
@@ -2675,7 +2839,7 @@ onPrefs(function () {
   handleYRatio = handlePrefRatio();
   ensureHandle();
   if (picker) closePicker();
-  checkOrientation();
+  checkOrientation(true);
   if (win) {
     if (win.mode === "win") layoutWindow(win, win.frame);
     if (!Pbool("keyboard", true)) unlockKeyboard(win);
@@ -2690,10 +2854,12 @@ every(0.25, function () {
   if (!active || !stage) return;
   if (isLockScreen()) return;
   checkOrientation();
+  if (Date.now() < rotHoldUntil) return;
   normalizeHost();
 });
 every(0.5, function () {
   if (!active) return;
+  if (Date.now() < rotHoldUntil) return; // 3.1.0：系统旋转过渡期间不重排、也不把临时隐藏的宿主窗口提前显示出来
   if (!ensureHost()) return;
   normalizeHost();
   ensureStageAttached();
