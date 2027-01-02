@@ -1,10 +1,13 @@
-// FloatWin 3.0.3 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
+// FloatWin 3.0.4 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
 //
 // 原理：在 SpringBoard 里建一个触控穿透的宿主窗口（SBFTouchPassThroughWindow，windowLevel 2001），
 // 窗口里放一个 stage（方向层）：竖屏时就是普通全屏视图；横屏时把 stage 旋转 ±90°（方向表与
 // SpringBoard 的 SBFTransformFromOrientationToOrientation 一致：3 → +90°、4 → -90°），
 // 所有悬浮界面（小白条、小窗、迷你小窗、选择面板、删除区、提示）都在 stage 的「逻辑屏幕坐标」里排版，
 // 所以横竖屏切换时只要换一下逻辑尺寸并重排，整套界面就跟着手机方向走。
+// 方向判定（3.0.4）：设备物理方向、当前界面方向、前台 App 自身场景方向三路合并——
+//   物理横屏（3/4）直接跟随手机；设备读数竖屏但前台 App 场景/系统界面已是横屏（横屏游戏、强制横屏 App）也跟随横屏；
+//   平放/未知（0/5）保持当前方向；每次变化把三路读数打进日志（orientation sources: ...）便于排查。
 // 触摸穿透：stage 是全屏普通视图，会吞掉落在空白处的触摸（屏幕就点不动了）；
 // 所以 hook 宿主窗口（SBFTouchPassThroughWindow）的 hitTest：命中的是 stage 自身时返回 nil，触摸穿透到下面。
 // 注意：jinsb 关闭开关时会让所有 hook 直接放行（hitTest 不再穿透），所以关闭 / 禁用时必须把宿主窗口隐藏。
@@ -19,7 +22,8 @@
 //   启动
 //     · 屏幕侧边「小白条」：上下拖动移动位置（记住）；直接往屏幕里侧滑 → 应用面板跟着手指出现，
 //       滑到某个图标上松手 → 直接打开该 App 的小窗（松在空白处 = 取消）
-//     · 单击小白条 → 打开应用面板（可滑动的图标网格，点图标打开，点空白/× 关闭）
+//     · 单击小白条 → 打开选择面板：3.0.4 起是**完全透明、靠边排列的紧凑 3 列小面板**（贴在小白条那一侧），
+//       **先显示「最近使用」**（自动记住最近打开的 8 个 App，持久化到插件偏好），下面是「全部应用」，可上下滑动
 //   小窗
 //     · 内容铺满圆角白底窗口（无标题栏），窗口四周有一圈白色细边；顶部正中白色小指示条 + 三个小点
 //     · 顶部正中三个小点（指示条）：按住拖动移动窗口；点按展开「关闭 / 放大 / 缩小」
@@ -37,7 +41,7 @@
 //
 // 脚本运行在 SpringBoard，重启 / respring 后失效，需要重新打开 jinsb 注入。
 
-var FW_VERSION = "3.0.3";
+var FW_VERSION = "3.0.4";
 var FW_ID = "com.jinsb.floatwin";
 var FW_PREFIX = "fw.";
 var GT_CLASS = "SBCaptureHardwareButton";
@@ -67,6 +71,7 @@ var stage = null;         // 方向层（逻辑屏幕坐标）
 var orientationReady = false;
 var orientation = { iface: 1, land: false, w: 390, h: 844, rot: 0 };
 var sawDevOrient = false;  // 设备方向是否上报过有效值（1-4）
+var lastOrientSrc = "";
 var lastPhys = null;
 var handleView = null;
 var handleDrag = null;
@@ -227,34 +232,61 @@ function rotationTransform(deg) {
   if (deg === 90) return [0, 1, -1, 0, 0, 0];
   return [1, 0, 0, 1, 0, 0];
 }
-// 设备物理方向优先（手机横过来就转，不管前台 App 是否锁竖屏）；
-// 平放 / 未知（0、5）时保持当前方向，避免手机平放时被系统界面方向拉回竖屏来回翻；
-// 完全读不到才退回 SpringBoard 当前界面方向 / 宿主场景方向。
-function readOrientation() {
-  var o = 0, got = false;
-  safe("readUIDev", function () {
-    var d = C("UIDevice").currentDevice();
-    if (d) { o = Number(d.orientation()); got = true; }
-  });
-  if (o === 2) o = 1;
-  if (got && o >= 1 && o <= 4) { sawDevOrient = true; return o; }
-  // 平放 / 未知：如果设备方向上报本来是可用的，就保持当前方向（不要被桌面界面方向拉回竖屏来回翻）
-  if (got && sawDevOrient) return orientation.iface || 1;
-  var aio = 0;
+function uiInterfaceOrientation() {
+  var o = 0;
   safe("readAppOrient", function () {
     var app = C("UIApplication").sharedApplication();
-    if (app && app.respondsToSelector_("activeInterfaceOrientation")) aio = Number(app.activeInterfaceOrientation());
+    if (app && app.respondsToSelector_("activeInterfaceOrientation")) o = Number(app.activeInterfaceOrientation());
   });
-  if (aio === 2) aio = 1;
-  if (aio >= 1 && aio <= 4) return aio;
-  var io = 0;
-  safe("readSceneOrient", function () {
-    var hs = hostScene();
-    if (hs && hs.respondsToSelector_("interfaceOrientation")) io = Number(hs.interfaceOrientation());
+  if (o === 2) o = 1;
+  return (o >= 1 && o <= 4) ? o : 0;
+}
+// 前台 App 自己的场景方向：某些横屏游戏 / 强制横屏的 App 在系统界面方向读数仍是竖屏时，
+// 它的场景已经是 3/4 —— 这时悬浮层要跟着屏幕里的横屏画面转，不能停在竖屏（3.0.3 横屏整层侧着就是这个原因）。
+function frontSceneOrientation() {
+  var o = 0;
+  safe("readFrontSceneOrient", function () {
+    var fb = frontAppBundle();
+    if (!fb) return;
+    if (win && win.bundle === fb) return; // 小窗里托管的 App 不代表整块屏幕方向
+    var sc = sceneOf(fb);
+    if (!sc || !sc.isValid()) return;
+    var v = sceneContentOrientation(sc, sceneMode(sc) === SCENE_COUNTER_MODE);
+    if (v >= 1 && v <= 4) o = v;
   });
-  if (io === 2) io = 1;
-  if (io >= 1 && io <= 4) return io;
-  return orientation.iface || 1;
+  if (o === 2) o = 1;
+  return o;
+}
+// 方向来源按优先级合并：
+//   1. 设备物理方向是横屏（3/4）→ 直接跟随手机（不管前台 App 是否锁竖屏，用户要的就是手机横过来就转）；
+//   2. 系统当前界面方向 / 前台 App 场景方向是横屏（3/4）→ 跟随屏幕里实际显示的横屏画面
+//      （横屏游戏、强制横屏 App 即使在竖屏锁定 / 设备方向读数不可靠时也能跟上）；
+//   3. 设备竖屏（1）→ 竖屏；
+//   4. 平放 / 未知（0、5）→ 只要收到过有效方向就保持当前方向（不来回翻），否则退回界面方向 / 前台场景方向。
+function readOrientation() {
+  var devRaw = 0, got = false;
+  safe("readUIDev", function () {
+    var d = C("UIDevice").currentDevice();
+    if (d) { var v = Number(d.orientation()); devRaw = isFinite(v) ? v : 0; got = true; }
+  });
+  var dev = (devRaw === 2) ? 1 : devRaw;
+  var ui = uiInterfaceOrientation();
+  var fr = frontSceneOrientation();
+  var pick = 0;
+  if (dev === 3 || dev === 4) { sawDevOrient = true; pick = dev; }
+  else if (ui === 3 || ui === 4) pick = ui;
+  else if (fr === 3 || fr === 4) pick = fr;
+  else if (dev === 1) { sawDevOrient = true; pick = 1; }
+  else if (got && sawDevOrient) pick = orientation.iface || 1;
+  else if (ui) pick = ui;
+  else if (fr) pick = fr;
+  else pick = orientation.iface || 1;
+  var src = "dev " + devRaw + ", ui " + ui + ", front " + fr;
+  if (src !== lastOrientSrc) {
+    lastOrientSrc = src;
+    log("[FloatWin] orientation sources: " + src);
+  }
+  return pick;
 }
 function applyStageGeometry() {
   if (!stage) return;
@@ -394,7 +426,7 @@ function checkOrientation() {
   if (win) { win.drag = null; win.resize = null; win.resizeSeq = (win.resizeSeq || 0) + 1; }
   if (!stage) return false;
   applyStageGeometry();
-  log("[FloatWin] orientation " + orientation.iface + " " + (orientation.land ? "landscape" : "portrait") + " " + orientation.w + "x" + orientation.h);
+  log("[FloatWin] orientation " + orientation.iface + " " + (orientation.land ? "landscape" : "portrait") + " " + orientation.w + "x" + orientation.h + (lastOrientSrc ? " (" + lastOrientSrc + ")" : ""));
   ensureHandle();
   layoutHandle();
   if (picker) { closePicker(); openPicker(); }
@@ -774,6 +806,43 @@ function handleDragGesture(g) {
 }
 
 // ---------- 选择 App 面板 ----------
+// 透明、靠边、紧凑的 3 列图标面板（3.0.4）：
+//   · 整体背景完全透明（不压暗、不挡桌面），面板贴在小白条所在一侧屏幕边缘；
+//   · 先显示「最近使用」（记住最近打开过的 App，最多 8 个），再显示「全部应用」（不含已列在最近里的）；
+//   · 可上下滑动；从侧边小白条直接侧滑出来的交互模式下，手指滑到图标上松手即打开。
+function recentIds() {
+  var raw = "";
+  safe("recentRead", function () { raw = String(P("recent", "") || ""); });
+  var out = [], seen = {};
+  var parts = raw.split("|");
+  for (var i = 0; i < parts.length && out.length < 8; i++) {
+    var id = parts[i];
+    if (!id || seen[id]) continue;
+    seen[id] = true;
+    out.push(id);
+  }
+  return out;
+}
+function rememberRecent(bundle) {
+  if (!bundle) return;
+  var ids = recentIds().filter(function (x) { return x !== bundle; });
+  ids.unshift(bundle);
+  if (ids.length > 8) ids = ids.slice(0, 8);
+  safe("recentSave", function () { setPref("recent", ids.join("|")); });
+}
+function pickerApps() {
+  var all = allApps(), map = {};
+  for (var i = 0; i < all.length; i++) map[all[i].id] = all[i];
+  var recent = [], used = {};
+  var ids = recentIds();
+  for (var j = 0; j < ids.length; j++) {
+    var a = map[ids[j]];
+    if (a && !used[a.id]) { recent.push(a); used[a.id] = true; }
+  }
+  var others = [];
+  for (var k = 0; k < all.length; k++) if (!used[all[k].id]) others.push(all[k]);
+  return { recent: recent, others: others };
+}
 // opts.interactive = true：从侧边小白条直接滑出来的「拖到图标上松手即打开」模式（面板不滚动，由手指拖动定位）
 function openPicker(opts) {
   if (!active || !ensureHost() || !stage) return;
@@ -782,9 +851,9 @@ function openPicker(opts) {
   var ls = logicalSize(), ins = insets();
   var overlay = C("UIView").alloc().initWithFrame_([0, 0, ls[0], ls[1]]);
   if (!overlay) return;
-  overlay.setBackgroundColor_(rgba(0, 0, 0, 0.38));
+  overlay.setBackgroundColor_(clearColor());   // 透明：不压暗、不挡桌面
   overlay.setUserInteractionEnabled_(true);
-  // 空白点击层在卡片下面：点卡片外的空白会命中它并关闭面板，点卡片本身则不会触发它
+  // 空白点击层在面板下面：点面板外的空白会命中它并关闭面板
   var dismiss = C("UIView").alloc().initWithFrame_([0, 0, ls[0], ls[1]]);
   if (dismiss) {
     dismiss.setBackgroundColor_(clearColor());
@@ -793,32 +862,42 @@ function openPicker(opts) {
     overlay.addSubview_(dismiss);
   }
 
-  var cardW = Math.min(ls[0] - 24 - (orientation.land ? 80 : 0), 560);
-  var usableH = ls[1] - ins.top - ins.bottom;
-  var cardH = Math.min(usableH - 20, 640);
-  var cardX = (ls[0] - cardW) / 2;
-  var cardY = ins.top + (usableH - cardH) / 2;
+  // 紧凑面板：贴在小白条所在一侧（侧边排列），3 列
+  var panelW = Math.min(orientation.land ? 236 : 244, ls[0] - 12);
+  var sideLeft = Pbool("handleLeft", false);
+  var panelX = sideLeft ? 4 : (ls[0] - panelW - 4);
+  var titleH = 34;
+  var usableH = ls[1] - ins.top - ins.bottom - 8;
+  var padX = 8, cellH = 82;
+  var cols = 3;
+  var cellW = (panelW - padX * 2) / cols;
+  var apps = pickerApps();
+  var total = 2;
+  if (apps.recent.length) total += 22 + Math.ceil(apps.recent.length / cols) * cellH + 4;
+  total += 22 + Math.ceil(Math.max(1, apps.others.length) / cols) * cellH;
+  var maxScrollH = Math.max(120, usableH - titleH);
+  var scrollH = Math.min(maxScrollH, total + 6);
+  var panelH = titleH + scrollH;
+  var anchor = handleView ? (handleTop() - 20) : (ins.top + 40);
+  var panelY = clamp(anchor, ins.top + 4, Math.max(ins.top + 4, ls[1] - ins.bottom - panelH - 4));
 
-  var card = C("UIView").alloc().initWithFrame_([cardX, cardY, cardW, cardH]);
-  card.setBackgroundColor_(rgba(0.10, 0.11, 0.14, 0.97));
-  card.setUserInteractionEnabled_(true);
-  card.layer().setCornerRadius_(22);
-  card.setClipsToBounds_(true);
-  overlay.addSubview_(card);
+  var panel = C("UIView").alloc().initWithFrame_([panelX, panelY, panelW, panelH]);
+  panel.setBackgroundColor_(clearColor());     // 面板本身也透明
+  panel.setUserInteractionEnabled_(true);
+  overlay.addSubview_(panel);
 
-  var title = label([16, 12, cardW - 64, 26], "选择小窗应用", 17, white(0.96), 0);
-  if (title) card.addSubview_(title);
+  var title = label([10, 4, panelW - 44, 24], "小窗应用", 13.5, white(0.96), 0);
+  if (title) panel.addSubview_(title);
 
-  var close = roundButton(cardW - 42, 12, 30, "×", 18);
+  var close = roundButton(panelW - 32, 3, 26, "×", 16);
   if (close) {
     addGesture("UITapGestureRecognizer", FW_PREFIX + "pick.close", close);
-    card.addSubview_(close);
+    panel.addSubview_(close);
   }
 
-  // 应用列表：UIScrollView 纵向滚动网格（不用翻页），图标格子更大、手指直接滑
-  var gridTop = 46, gridH = Math.max(80, cardH - gridTop - 12);
+  // 应用列表：UIScrollView 纵向滚动（章节标题 + 图标格子）
   var scroll = safe("pickScroll", function () {
-    var s = C("UIScrollView").alloc().initWithFrame_([0, gridTop, cardW, gridH]);
+    var s = C("UIScrollView").alloc().initWithFrame_([0, titleH, panelW, scrollH]);
     if (!s) return null;
     s.setBackgroundColor_(clearColor());
     s.setUserInteractionEnabled_(true);
@@ -827,28 +906,31 @@ function openPicker(opts) {
     s.setAlwaysBounceVertical_(true);
     s.setBounces_(true);
     s.setDelaysContentTouches_(false);
-    card.addSubview_(s);
+    panel.addSubview_(s);
     return s;
   }, null);
   if (!scroll) {
     // 万一没有 UIScrollView：退回不滚动的网格（只显示第一屏）
     scroll = safe("pickPlain", function () {
-      var s = C("UIView").alloc().initWithFrame_([0, gridTop, cardW, gridH]);
+      var s = C("UIView").alloc().initWithFrame_([0, titleH, panelW, scrollH]);
       if (!s) return null;
       s.setBackgroundColor_(clearColor());
       s.setUserInteractionEnabled_(true);
       s.setClipsToBounds_(true);
-      card.addSubview_(s);
+      panel.addSubview_(s);
       return s;
     }, null);
   }
   if (!scroll) return;
 
   picker = {
-    overlay: overlay, card: card, scroll: scroll, list: allApps(),
-    cardW: cardW, cardH: cardH, cardX: cardX, cardY: cardY,
-    gridTop: gridTop, gridH: gridH, cols: 4, cells: [], cellFrames: [],
-    interactive: interactive, contentH: 0, offY: 0,
+    overlay: overlay, card: panel, scroll: scroll,
+    list: apps.recent.concat(apps.others), recent: apps.recent.slice(), others: apps.others.slice(),
+    cardW: panelW, cardH: panelH, cardX: panelX, cardY: panelY,
+    titleH: titleH, gridTop: 0, gridH: scrollH,
+    padX: padX, cellW: cellW, cellH: cellH,
+    cols: cols, cells: [], cellFrames: [], contentH: total + 6,
+    interactive: interactive, offY: 0,
     hlIdx: -1, hlCell: null, hlApp: null
   };
   stage.addSubview_(overlay);
@@ -859,7 +941,7 @@ function openPicker(opts) {
       if (scroll.respondsToSelector_("setScrollEnabled:")) scroll.setScrollEnabled_(false);
     });
   }
-  log("[FloatWin] picker opened (" + picker.list.length + " apps" + (interactive ? ", drag select" : "") + ")");
+  log("[FloatWin] picker opened (" + picker.list.length + " apps, " + picker.recent.length + " recent" + (interactive ? ", drag select" : "") + ")");
 }
 // 拖动选择模式：高亮手指所在的图标
 function setPickerHighlight(idx) {
@@ -877,7 +959,7 @@ function setPickerHighlight(idx) {
   pk.hlApp = (idx >= 0 && idx < pk.list.length) ? pk.list[idx] : null;
   if (pk.hlCell) {
     safe("pickHlOn", function () {
-      pk.hlCell.setBackgroundColor_(rgba(1, 1, 1, 0.16));
+      pk.hlCell.setBackgroundColor_(rgba(1, 1, 1, 0.20));
       pk.hlCell.layer().setCornerRadius_(16);
     });
   }
@@ -886,7 +968,7 @@ function setPickerHighlight(idx) {
 function pickerDragMove(p) {
   var pk = picker;
   if (!pk || !pk.interactive || !p) return;
-  var top = pk.cardY + pk.gridTop, bottom = top + pk.gridH;
+  var top = pk.cardY + pk.titleH, bottom = top + pk.gridH;
   var maxOff = Math.max(0, pk.contentH - pk.gridH);
   var off = pk.offY || 0, no = off;
   if (p[1] < top + 34 && off > 0) no = Math.max(0, off - 16);
@@ -899,11 +981,11 @@ function pickerDragMove(p) {
   }
   var hit = -1;
   if (p[1] >= top && p[1] <= bottom) {
-    for (var i = 0; i < pk.cells.length; i++) {
+    for (var i = 0; i < pk.cellFrames.length; i++) {
       var f = pk.cellFrames[i];
       if (!f) continue;
-      var cy = top + f[1] - pk.offY;
-      if (p[0] >= pk.cardX + f[0] && p[0] <= pk.cardX + f[0] + f[2] && p[1] >= cy && p[1] <= cy + f[3]) { hit = i; break; }
+      var cx = pk.cardX + f[0], cy = top + f[1] - pk.offY;
+      if (p[0] >= cx && p[0] <= cx + f[2] && p[1] >= cy && p[1] <= cy + f[3]) { hit = i; break; }
     }
   }
   setPickerHighlight(hit);
@@ -933,38 +1015,56 @@ function fillPickerGrid() {
   pk.cells = [];
   pk.cellFrames = [];
   pk.hlIdx = -1; pk.hlCell = null; pk.hlApp = null;
-  var n = pk.list.length;
-  var padX = 10;
-  var cols = pk.cardW >= 480 ? 5 : 4;
-  var cellW = (pk.cardW - padX * 2) / cols;
-  var cellH = Math.max(94, Math.min(118, cellW * 1.12));
-  var rows = Math.max(1, Math.ceil(n / cols));
-  var contentH = rows * cellH + 6;
-  pk.cols = cols;
-  pk.contentH = Math.max(contentH, pk.gridH);
+  var padX = pk.padX, cellW = pk.cellW, cellH = pk.cellH, cols = pk.cols;
+  var y = 2;
+
+  function addHeader(text) {
+    safe("pickHeader", function () {
+      var l = label([padX + 2, y + 2, pk.cardW - padX * 2 - 4, 18], text, 11.5, white(0.66), 0);
+      if (l) pk.scroll.addSubview_(l);
+    });
+    y += 22;
+  }
+  function addApps(arr, baseIdx) {
+    var n = arr.length;
+    for (var r = 0; r * cols < n; r++) {
+      var count = Math.min(cols, n - r * cols);
+      var off = Math.floor((cols - count) / 2);
+      for (var k = 0; k < count; k++) {
+        (function (idx, appObj, col) {
+          var cell = null;
+          var fx = padX + col * cellW, fy = y;
+          pk.cellFrames.push([fx, fy, cellW, cellH]);
+          safe("pickCell", function () {
+            cell = C("UIView").alloc().initWithFrame_([fx, fy, cellW, cellH]);
+            cell.setBackgroundColor_(clearColor());
+            cell.setUserInteractionEnabled_(true);
+            cell.setTag_(idx);
+            var iconS = Math.max(40, Math.min(52, Math.round(cellW * 0.58)));
+            var ic = iconView(appObj.id, iconS);
+            if (ic) { setFrame(ic, [(cellW - iconS) / 2, 8, iconS, iconS]); cell.addSubview_(ic); }
+            var nm = label([1, 8 + iconS + 4, cellW - 2, 16], appObj.name, 11, white(0.96), 1);
+            if (nm) cell.addSubview_(nm);
+            addGesture("UITapGestureRecognizer", FW_PREFIX + "pick.item", cell);
+            pk.scroll.addSubview_(cell);
+          });
+          pk.cells.push(cell);
+        })(baseIdx + r * cols + k, arr[r * cols + k], off + k);
+      }
+      y += cellH;
+    }
+  }
+  if (pk.recent.length) {
+    addHeader("最近使用");
+    addApps(pk.recent, 0);
+    y += 4;
+  }
+  addHeader("全部应用");
+  addApps(pk.others, pk.recent.length);
+  pk.contentH = Math.max(y + 6, pk.gridH);
   safe("pickContent", function () {
     if (pk.scroll.respondsToSelector_("setContentSize:")) pk.scroll.setContentSize_([pk.cardW, pk.contentH]);
   });
-  var iconS = Math.max(42, Math.min(56, Math.round(cellW * 0.58)));
-  for (var k = 0; k < n; k++) {
-    (function (idx, appObj, c, r) {
-      var cell = null;
-      pk.cellFrames[k] = [padX + c * cellW, r * cellH, cellW, cellH];
-      safe("pickCell", function () {
-        cell = C("UIView").alloc().initWithFrame_([padX + c * cellW, r * cellH, cellW, cellH]);
-        cell.setBackgroundColor_(clearColor());
-        cell.setUserInteractionEnabled_(true);
-        cell.setTag_(idx);
-        var ic = iconView(appObj.id, iconS);
-        if (ic) { setFrame(ic, [(cellW - iconS) / 2, 10 + Math.max(0, (cellH - 28 - iconS) / 2), iconS, iconS]); cell.addSubview_(ic); }
-        var nm = label([2, cellH - 22, cellW - 4, 16], appObj.name, 11.5, white(0.92), 1);
-        if (nm) cell.addSubview_(nm);
-        addGesture("UITapGestureRecognizer", FW_PREFIX + "pick.item", cell);
-        pk.scroll.addSubview_(cell);
-      });
-      if (cell) pk.cells.push(cell);
-    })(k, pk.list[k], k % cols, Math.floor(k / cols));
-  }
 }
 function pickerGesture(action, g) {
   var pk = picker;
@@ -1726,6 +1826,7 @@ function createWindow(bundle, scene) {
   layoutWindow(win, [startX, startY, width, 0]);
   saveRel(win);
   lockKeyboard(win);
+  rememberRecent(bundle);
   log("[FloatWin] opened " + bundle + " " + Math.round(win.frame[2]) + "x" + Math.round(win.frame[3]));
 }
 
