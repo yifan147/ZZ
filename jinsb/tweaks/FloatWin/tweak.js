@@ -1,14 +1,19 @@
-// FloatWin 3.0.2 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
+// FloatWin 3.0.3 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
 //
 // 原理：在 SpringBoard 里建一个触控穿透的宿主窗口（SBFTouchPassThroughWindow，windowLevel 2001），
-// 窗口里放一个 stage（方向层）：竖屏时就是普通全屏视图；横屏时把 stage 旋转 ±90°，
+// 窗口里放一个 stage（方向层）：竖屏时就是普通全屏视图；横屏时把 stage 旋转 ±90°（方向表与
+// SpringBoard 的 SBFTransformFromOrientationToOrientation 一致：3 → +90°、4 → -90°），
 // 所有悬浮界面（小白条、小窗、迷你小窗、选择面板、删除区、提示）都在 stage 的「逻辑屏幕坐标」里排版，
 // 所以横竖屏切换时只要换一下逻辑尺寸并重排，整套界面就跟着手机方向走。
 // 触摸穿透：stage 是全屏普通视图，会吞掉落在空白处的触摸（屏幕就点不动了）；
 // 所以 hook 宿主窗口（SBFTouchPassThroughWindow）的 hitTest：命中的是 stage 自身时返回 nil，触摸穿透到下面。
 // 注意：jinsb 关闭开关时会让所有 hook 直接放行（hitTest 不再穿透），所以关闭 / 禁用时必须把宿主窗口隐藏。
 // 小窗内容：把另一个 App 的 FBScene 通过 uiPresentationManager 的 presenter 托管进来，
-// 再按小窗宽度等比缩放（不改 App 的场景尺寸，画面真实可点、会刷新）。
+// 再按小窗宽度等比缩放（画面真实可点、会刷新）。iPhone 类 App 的场景是「竖屏缓冲 + App 自己在里面转内容」
+// （interfaceOrientationMode = 100），小窗在横屏时不去改它的缓冲尺寸，而是把画面反向转 90° 显示，
+// 与 SpringBoard 自己的 SBDeviceApplicationSceneView counter rotation 一致。
+// 防止黑一下：托管场景除了 FBScene.updateSettings 还要挡住 UISceneHostingActivationState 的 setForeground:NO
+// 和 UIMutableApplicationSceneSettings 的 deactivationReasons，另外给 App 进程挂 RBSAssertion 防挂起。
 //
 // 交互（vivo OriginOS 小窗）：
 //   启动
@@ -32,7 +37,7 @@
 //
 // 脚本运行在 SpringBoard，重启 / respring 后失效，需要重新打开 jinsb 注入。
 
-var FW_VERSION = "3.0.2";
+var FW_VERSION = "3.0.3";
 var FW_ID = "com.jinsb.floatwin";
 var FW_PREFIX = "fw.";
 var GT_CLASS = "SBCaptureHardwareButton";
@@ -51,6 +56,7 @@ var MINI = 54, MINI_ICON = 42, MINI_MARGIN = 4;
 var DEL_H = 90;                             // 底部删除区高度（从逻辑屏底往上）
 var DEL_WAKE = 190;                         // 窗口顶部拖到距屏底这么近就显示删除区
 var HOST_TAG = 7903311, STAGE_TAG = 7903312; // 触摸穿透 hook 用：标记宿主窗口与方向层
+var SCENE_COUNTER_MODE = 100;               // interfaceOrientationMode = 100：竖屏缓冲里由 App 自己转内容（iPhone 类 App）
 
 var active = false;
 var switchOn = true;
@@ -60,6 +66,7 @@ var holder = null;        // 同 host
 var stage = null;         // 方向层（逻辑屏幕坐标）
 var orientationReady = false;
 var orientation = { iface: 1, land: false, w: 390, h: 844, rot: 0 };
+var sawDevOrient = false;  // 设备方向是否上报过有效值（1-4）
 var lastPhys = null;
 var handleView = null;
 var handleDrag = null;
@@ -210,23 +217,36 @@ function infoFor(iface) {
   var ps = physScreen();
   var land = (iface === 3 || iface === 4);
   if (!land) return { iface: (iface === 2 ? 2 : 1), land: false, w: ps[2], h: ps[3], rot: 0 };
-  return { iface: iface, land: true, w: ps[3], h: ps[2], rot: (iface === 3 ? -90 : 90) };
+  // 方向角与 SpringBoard 的 SBFTransformFromOrientationToOrientation 表一致：3 → +90°、4 → -90°。
+  // （3.0.2 之前这里写反了：横屏时整套界面上下颠倒，小白条正好落到屏幕顶部刘海区里看不见。）
+  return { iface: iface, land: true, w: ps[3], h: ps[2], rot: (iface === 3 ? 90 : -90) };
 }
-// 3 = 手机顶部在物理左侧（Home 条在右）→ stage 逆时针转 90°；4 相反
+// 顺时针为 +90（UIKit 的 y 轴朝下）。3 = 手机顶边在物理左侧（Home 条在右）→ 内容顺时针 +90°。
 function rotationTransform(deg) {
   if (deg === -90) return [0, -1, 1, 0, 0, 0];
   if (deg === 90) return [0, 1, -1, 0, 0, 0];
   return [1, 0, 0, 1, 0, 0];
 }
-// 设备物理方向优先（手机横过来就转，不管前台 App 是否锁竖屏）；平放/未知时退回宿主场景的界面方向
+// 设备物理方向优先（手机横过来就转，不管前台 App 是否锁竖屏）；
+// 平放 / 未知（0、5）时保持当前方向，避免手机平放时被系统界面方向拉回竖屏来回翻；
+// 完全读不到才退回 SpringBoard 当前界面方向 / 宿主场景方向。
 function readOrientation() {
-  var o = 0;
+  var o = 0, got = false;
   safe("readUIDev", function () {
     var d = C("UIDevice").currentDevice();
-    if (d) o = Number(d.orientation());
+    if (d) { o = Number(d.orientation()); got = true; }
   });
   if (o === 2) o = 1;
-  if (o === 1 || o === 3 || o === 4) return o;
+  if (got && o >= 1 && o <= 4) { sawDevOrient = true; return o; }
+  // 平放 / 未知：如果设备方向上报本来是可用的，就保持当前方向（不要被桌面界面方向拉回竖屏来回翻）
+  if (got && sawDevOrient) return orientation.iface || 1;
+  var aio = 0;
+  safe("readAppOrient", function () {
+    var app = C("UIApplication").sharedApplication();
+    if (app && app.respondsToSelector_("activeInterfaceOrientation")) aio = Number(app.activeInterfaceOrientation());
+  });
+  if (aio === 2) aio = 1;
+  if (aio >= 1 && aio <= 4) return aio;
   var io = 0;
   safe("readSceneOrient", function () {
     var hs = hostScene();
@@ -245,6 +265,39 @@ function applyStageGeometry() {
     stage.setCenter_([ps[2] / 2, ps[3] / 2]);
     stage.setTransform_(rotationTransform(orientation.rot));
   });
+}
+// 宿主窗口必须始终是「物理竖屏坐标」：SpringBoard 在某些过渡 / 界面方向变化时可能给它加过 transform 或改过 frame，
+// 一旦被动过，stage 里的整套界面就会跑到屏幕外（看起来就是「横屏后自动消失」）。每次巡检都把它掰回来。
+function normalizeHost() {
+  if (!host) return false;
+  var fixed = false;
+  safe("hostNorm", function () {
+    var ps = physScreen();
+    var t = host.transform();
+    var id = true;
+    if (t && typeof t === "object" && t.length >= 6) {
+      id = Math.abs(Number(t[0]) - 1) < 0.001 && Math.abs(Number(t[1])) < 0.001 &&
+           Math.abs(Number(t[2])) < 0.001 && Math.abs(Number(t[3]) - 1) < 0.001 &&
+           Math.abs(Number(t[4])) < 0.5 && Math.abs(Number(t[5])) < 0.5;
+    }
+    if (!id) { host.setTransform_([1, 0, 0, 1, 0, 0]); fixed = true; }
+    var f = host.frame();
+    var fok = f && Math.abs(Number(f[0])) < 0.5 && Math.abs(Number(f[1])) < 0.5 &&
+              Math.abs(Number(f[2]) - ps[2]) < 0.5 && Math.abs(Number(f[3]) - ps[3]) < 0.5;
+    if (!fok) { host.setFrame_([0, 0, ps[2], ps[3]]); fixed = true; }
+    if (host.isHidden()) { host.setHidden_(false); fixed = true; }
+  });
+  if (fixed) log("[FloatWin] host geometry repaired");
+  return fixed;
+}
+// stage 必须还在宿主窗口里
+function ensureStageAttached() {
+  if (!stage || !holder) return;
+  var ok = safe("stageAttached", function () { return !!(stage.superview() && stage.superview().isEqual_(holder)); }, true);
+  if (!ok) {
+    safe("stageReadd", function () { holder.addSubview_(stage); });
+    log("[FloatWin] stage reattached");
+  }
 }
 function ensureStage() {
   if (!holder) return false;
@@ -329,6 +382,8 @@ function ensureHost() {
 
 // ---------- 横竖屏切换 ----------
 function checkOrientation() {
+  normalizeHost();
+  ensureStageAttached();
   var iface = targetIface();
   if (iface === orientation.iface) return false;
   orientation = infoFor(iface);
@@ -340,13 +395,14 @@ function checkOrientation() {
   if (!stage) return false;
   applyStageGeometry();
   log("[FloatWin] orientation " + orientation.iface + " " + (orientation.land ? "landscape" : "portrait") + " " + orientation.w + "x" + orientation.h);
+  ensureHandle();
   layoutHandle();
   if (picker) { closePicker(); openPicker(); }
   if (win) {
     if (win.mode === "win") {
       if (win.navOpen) closeNav(win);
       if (!win.releasing) {
-        applySceneOrientation(win, orientation.iface);
+        applySceneOrientation(win, orientation.iface, true);
         refreshSceneMetrics(win);
         layoutWindow(win, frameFromRel(win), true);
         saveRel(win);
@@ -1007,9 +1063,37 @@ function patchActiveSettings(copy) {
   if (copy.respondsToSelector_("setOccluded:")) copy.setOccluded_(false);
   if (copy.respondsToSelector_("setDeactivationReasons:")) copy.setDeactivationReasons_(0);
 }
-// 请求 App 场景跟随手机方向：先只改 interfaceOrientation，确认生效后再把场景 frame 调成对应方向的屏幕尺寸；
-// 若 App 不接受该方向（例如只支持竖屏的 App），恢复竖屏并保持竖屏比例
-function applySceneOrientation(w, iface) {
+// 场景的 interfaceOrientationMode：100 = 竖屏缓冲 + App 自己在里面转内容（iPhone 类 App，同 SBDeviceApplicationSceneView
+// 的 _sceneDrivesOwnRotation）；其它值 = 缓冲尺寸本身就跟着界面方向走。
+function sceneMode(scene) {
+  return safe("sceneMode", function () {
+    var s = scene.settings();
+    if (s && s.respondsToSelector_("interfaceOrientationMode")) return Number(s.interfaceOrientationMode()) || 0;
+    return 0;
+  }, 0);
+}
+// 场景实际画出来的方向（counter 模式下要读 clientSettings.interfaceOrientation，App 拒绝时它就是竖屏）
+function sceneContentOrientation(scene, counter) {
+  return safe("sceneOrientRead", function () {
+    var o = 0;
+    if (counter && scene.respondsToSelector_("clientSettings")) {
+      var cs = scene.clientSettings();
+      if (cs && cs.respondsToSelector_("interfaceOrientation")) o = Number(cs.interfaceOrientation());
+    }
+    if (!(o >= 1 && o <= 4)) {
+      var s = scene.settings();
+      if (s && s.respondsToSelector_("interfaceOrientation")) o = Number(s.interfaceOrientation());
+    }
+    return (o >= 1 && o <= 4) ? o : 1;
+  }, 1);
+}
+// 请求 App 场景跟随手机方向：
+//   · 先查 App 支持的方向（supportedInterfaceOrientations），不支持就不去请求（保持竖屏）；
+//   · 只改 interfaceOrientation（不动场景缓冲尺寸——counter 模式的 iPhone App 缓冲永远是竖屏参考尺寸）；
+//   · 请求发出后不立刻「判定被拒绝」：iOS 是异步应用的，App 可能过几百毫秒才接受/拒绝；
+//     实际画出来的方向由 maintainWindow 每次按 clientSettings.interfaceOrientation 读取并重试（同 MilkyWay 的 followContentOrientation）；
+//   · 非 counter 场景：缓冲尺寸跟着方向走，再把 frame 调成对应方向的屏幕尺寸。
+function applySceneOrientation(w, iface, force) {
   if (!w || w.releasing || !w.scene) return false;
   var valid = safe("scnValid", function () { return !!w.scene.isValid(); }, false);
   if (!valid) return false;
@@ -1017,60 +1101,129 @@ function applySceneOrientation(w, iface) {
   var ps = physScreen();
   var tw = land ? ps[3] : ps[2], th = land ? ps[2] : ps[3];
   var scn = w.scene;
+  var want = land ? iface : 1;
   ownSceneUpdate++;
   try {
     var cur = scn.settings();
     if (!cur) return false;
-    var curO = safe("curOrient", function () {
-      return cur.respondsToSelector_("interfaceOrientation") ? Number(cur.interfaceOrientation()) : 0;
-    }, 0);
-    if (curO !== iface) {
+    var counter = sceneMode(scn) === SCENE_COUNTER_MODE;
+    if (want !== 1) {
+      var allowed = safe("sceneSupports", function () {
+        var cs = scn.respondsToSelector_("clientSettings") ? scn.clientSettings() : null;
+        if (!cs || !cs.respondsToSelector_("supportedInterfaceOrientations")) return -1;
+        return Number(cs.supportedInterfaceOrientations());
+      }, -1);
+      if (allowed > 0 && !(allowed & (1 << want))) {
+        if (w.unsupportedOrient !== want) {
+          log("[FloatWin] scene unsupported orientation " + want + " for " + w.bundle);
+          w.unsupportedOrient = want;
+        }
+        want = 1;
+      } else if (w.unsupportedOrient === want) {
+        w.unsupportedOrient = 0;
+      }
+    }
+    var curO = sceneContentOrientation(scn, counter);
+    var targetChanged = w.reqOrient !== want;
+    var settingsO = 0;
+    safe("setOrientRead", function () {
+      var s = scn.settings();
+      if (s && s.respondsToSelector_("interfaceOrientation")) settingsO = Number(s.interfaceOrientation()) || 0;
+    });
+    // 已经请求过同一个方向、settings 也已经是它：只是 App 还没转过来，等它，不要每秒重复发
+    var pendingAsk = Number(w.reqOrient) === want && settingsO === want && Date.now() - (w.reqAt || 0) < 4000;
+    if (curO !== want && (targetChanged || (force && !pendingAsk))) {
       var c1 = cur.mutableCopy();
       if (!c1 || !c1.respondsToSelector_("setInterfaceOrientation:")) return false;
-      c1.setInterfaceOrientation_(iface);
+      c1.setInterfaceOrientation_(want);
       patchActiveSettings(c1);
       scn.updateSettings_withTransitionContext_(c1, null);
-      cur = scn.settings();
-      curO = safe("curOrient2", function () {
-        return cur.respondsToSelector_("interfaceOrientation") ? Number(cur.interfaceOrientation()) : 0;
-      }, 0);
+      w.reqOrient = want;
+      w.reqAt = Date.now();
+      curO = sceneContentOrientation(scn, counter);
+    } else if (curO === want) {
+      w.reqOrient = want;
     }
-    if (curO !== iface) {
-      log("[FloatWin] scene refused orientation " + iface + " (got " + curO + ") for " + w.bundle);
-      var cb = cur.mutableCopy();
-      if (cb && cb.respondsToSelector_("setInterfaceOrientation:")) {
-        cb.setInterfaceOrientation_(1);
-        patchActiveSettings(cb);
-        scn.updateSettings_withTransitionContext_(cb, null);
-      }
-      return false;
-    }
-    var f = safe("curFrame2", function () { return scn.settings().frame(); }, null);
-    var fw = f ? Number(f[2]) : 0, fh = f ? Number(f[3]) : 0;
-    if (Math.abs(fw - tw) > 1 || Math.abs(fh - th) > 1) {
-      var c2 = scn.settings().mutableCopy();
-      if (c2 && c2.respondsToSelector_("setFrame:")) {
-        c2.setFrame_([0, 0, tw, th]);
-        patchActiveSettings(c2);
-        scn.updateSettings_withTransitionContext_(c2, null);
+    if (!counter) {
+      var f = safe("curFrame2", function () { return scn.settings().frame(); }, null);
+      var fw = f ? Number(f[2]) : 0, fh = f ? Number(f[3]) : 0;
+      if (Math.abs(fw - tw) > 1 || Math.abs(fh - th) > 1) {
+        var c2 = scn.settings().mutableCopy();
+        if (c2 && c2.respondsToSelector_("setFrame:")) {
+          c2.setFrame_([0, 0, tw, th]);
+          patchActiveSettings(c2);
+          scn.updateSettings_withTransitionContext_(c2, null);
+        }
       }
     }
-    log("[FloatWin] scene orientation " + curO + " frame " + tw + "x" + th + " for " + w.bundle);
-    return true;
+    var key = curO + (counter ? "c" : "") + "/" + want;
+    if (w.orientLog !== key) {
+      w.orientLog = key;
+      log("[FloatWin] scene orientation " + curO + (counter ? " (counter)" : "") + " for " + w.bundle + (curO !== want ? " (want " + want + ")" : ""));
+    }
+    return curO === want;
   } catch (e) { noteErr("sceneOrient", e); return false; }
   finally { ownSceneUpdate--; }
 }
-function computeCrop(sz) {
-  var sceneLand = sz[0] > sz[1];
+// 由场景当前状态算出小窗要显示的「正立画面」尺寸与显示旋转：
+//   · counter + 横屏：缓冲 sz[0]×sz[1] 是竖屏参考尺寸，画面要旋转（3 → -90°、4 → +90°，同 MWWindowView），显示尺寸 [sz[1], sz[0]]
+//   · 其它：显示尺寸 = 缓冲尺寸（竖屏裁掉顶部状态栏区域）
+function metricsFor(scene) {
+  var sz = sceneSize(scene);
+  var counter = sceneMode(scene) === SCENE_COUNTER_MODE;
+  var o = sceneContentOrientation(scene, counter);
   var top = baseInsets().top;
-  return sceneLand ? 0 : clamp(top, 0, Math.floor(sz[1] * 0.2));
+  var crop = 0, dispW = sz[0], dispH = sz[1], rot = 0;
+  if (counter && (o === 3 || o === 4)) {
+    dispW = sz[1]; dispH = sz[0]; rot = (o === 3 ? -90 : 90);
+  } else {
+    crop = (sz[0] > sz[1]) ? 0 : clamp(top, 0, Math.floor(sz[1] * 0.2));
+    dispW = sz[0]; dispH = Math.max(1, sz[1] - crop);
+  }
+  return { sz: sz, counter: counter, orient: o, crop: crop, dispW: Math.max(1, dispW), dispH: Math.max(1, dispH), rot: rot };
 }
+// 刷新小窗的显示尺寸 / 裁剪 / 旋转；返回是否发生了变化
 function refreshSceneMetrics(w) {
-  var sz = sceneSize(w.scene);
-  w.sceneSize = sz;
-  w.crop = computeCrop(sz);
-  w.aspect = Math.max(1, sz[1] - w.crop) / Math.max(1, sz[0]);
-  return sz;
+  var m = metricsFor(w.scene);
+  var changed = !w.sceneSize || !w.dispW ||
+    Math.abs(m.sz[0] - w.sceneSize[0]) > 0.5 || Math.abs(m.sz[1] - w.sceneSize[1]) > 0.5 ||
+    m.crop !== w.crop || m.rot !== (w.rot || 0) || m.orient !== (w.orient || 1) ||
+    Math.abs(m.dispW - w.dispW) > 0.5 || Math.abs(m.dispH - w.dispH) > 0.5;
+  w.sceneSize = m.sz;
+  w.counter = m.counter;
+  w.orient = m.orient;
+  w.crop = m.crop;
+  w.dispW = m.dispW;
+  w.dispH = m.dispH;
+  w.rot = m.rot;
+  w.aspect = m.dispH / m.dispW;
+  return changed;
+}
+// 给托管的 App 进程挂一个 RBSAssertion（防挂起 / 防降频），照 MilkyWay 的 flags
+function acquireAssertion(w) {
+  if (!w || w.assertion || !w.bundle) return;
+  safe("rbs", function () {
+    var ctrl = C("SBApplicationController");
+    if (!ctrl) return;
+    var app = ctrl.sharedInstance().applicationWithBundleIdentifier_(w.bundle);
+    if (!app) return;
+    var pid = 0;
+    if (app.respondsToSelector_("pid")) pid = Number(app.pid());
+    if (!(pid > 0) && app.respondsToSelector_("processState")) {
+      var ps = app.processState();
+      if (ps && ps.respondsToSelector_("pid")) pid = Number(ps.pid());
+    }
+    if (!(pid > 0)) return;
+    var T = C("RBSTarget"), A = C("RBSLegacyAttribute"), S = C("RBSAssertion");
+    if (!T || !A || !S) return;
+    var target = T.targetWithPid_(pid);
+    var attr = A.attributeWithReason_flags_(7, (1 << 0) | (1 << 1) | (1 << 3) | (1 << 5));
+    if (!target || !attr) return;
+    var assertion = S.alloc().initWithExplanation_target_attributes_("FloatWin keep alive", target, [attr]);
+    if (!assertion) return;
+    assertion.acquireWithError_(null);
+    w.assertion = assertion;
+  });
 }
 function attachScene(w, scene) {
   var forwarded = keepSceneActive(scene);
@@ -1101,10 +1254,11 @@ function attachScene(w, scene) {
   w.forward = true;
   w.presenter = presenter;
   w.pview = pview;
-  applySceneOrientation(w, orientation.iface);
+  applySceneOrientation(w, orientation.iface, true);
   refreshSceneMetrics(w);
   setFrame(pview, [0, 0, w.sceneSize[0], w.sceneSize[1]]);
   w.box.addSubview_(pview);
+  acquireAssertion(w);
   return true;
 }
 
@@ -1119,8 +1273,7 @@ function widthLimits() {
   };
 }
 function contentHeightFor(w, width) {
-  var cropH = Math.max(1, w.sceneSize[1] - w.crop);
-  return width * cropH / Math.max(1, w.sceneSize[0]);
+  return width * Math.max(1, w.dispH) / Math.max(1, w.dispW);
 }
 function saveRel(w) {
   if (!w || !w.frame) return;
@@ -1148,7 +1301,7 @@ function layoutWindow(w, frame, quiet, free) {
   var contentH = contentHeightFor(w, width);
   if (contentH > maxH) {
     // 高度放不下（例如横屏里放竖屏 App）：按高度收窄，允许比常规最小宽度更小
-    var fitW = maxH * Math.max(1, w.sceneSize[0]) / Math.max(1, w.sceneSize[1] - w.crop);
+    var fitW = maxH * Math.max(1, w.dispW) / Math.max(1, w.dispH);
     width = clamp(fitW, Math.min(lim.min, 90), lim.max);
     contentH = contentHeightFor(w, width);
   }
@@ -1179,11 +1332,19 @@ function layoutWindow(w, frame, quiet, free) {
     setFrame(w.btnMin, [bx + (NAV_BTN_W + NAV_BTN_GAP) * 2, NAV_BTN_TOP, NAV_BTN_W, NAV_BTN_H]);
   }
 
-  // 内容：裁掉顶部状态栏区域，App 画面铺满整个圆角窗口
-  var scale = width / Math.max(1, w.sceneSize[0]);
+  // 内容：把 App 画面放进圆角窗口。
+  //   · 普通画面：裁掉顶部状态栏区域后等比缩放铺满
+  //   · counter 横屏画面（竖屏缓冲里 App 自己转好的内容）：把缓冲整张反向旋转（3 → -90°、4 → +90°）再缩放
+  var scale = width / Math.max(1, w.dispW);
   safe("boxLayout", function () {
-    w.box.setBounds_([0, w.crop, w.sceneSize[0], Math.max(1, w.sceneSize[1] - w.crop)]);
-    w.box.setTransform_([scale, 0, 0, scale, 0, 0]);
+    var bw = Math.max(1, w.sceneSize[0]), bh = Math.max(1, w.sceneSize[1]);
+    if (w.rot) {
+      w.box.setBounds_([0, 0, bw, bh]);
+      w.box.setTransform_(w.rot === 90 ? [0, scale, -scale, 0, 0, 0] : [0, -scale, scale, 0, 0, 0]);
+    } else {
+      w.box.setBounds_([0, w.crop, bw, Math.max(1, bh - w.crop)]);
+      w.box.setTransform_([scale, 0, 0, scale, 0, 0]);
+    }
     w.box.setCenter_([width / 2, contentH / 2]);
   });
   if (w.pview) setFrame(w.pview, [0, 0, w.sceneSize[0], w.sceneSize[1]]);
@@ -1437,11 +1598,10 @@ function createWindow(bundle, scene) {
   if (!holder || !stage) return;
   if (win) closeWindow(win, false);
   var ins = insets();
-  var sz0 = sceneSize(scene);
-  var crop0 = computeCrop(sz0);
-  var aspect0 = Math.max(1, sz0[1] - crop0) / Math.max(1, sz0[0]);
+  var m0 = metricsFor(scene);
+  var sz0 = m0.sz, crop0 = m0.crop;
   var width = defaultWidth();
-  var totalH = width * aspect0;
+  var totalH = width * m0.dispH / m0.dispW;
   var startX = 10 + (orientation.land ? 10 : 0), startY = ins.top + 6;
 
   var group = plainView([0, 0, width, totalH], null, 0);
@@ -1544,12 +1704,14 @@ function createWindow(bundle, scene) {
     nav: nav, navPill: navPill, dots: dots,
     btnClose: btnClose, btnFull: btnFull, btnMin: btnMin,
     frame: [startX, startY, width, 0],
-    sceneSize: sz0, crop: crop0, aspect: aspect0,
+    sceneSize: sz0, crop: crop0, aspect: m0.dispH / m0.dispW,
+    dispW: m0.dispW, dispH: m0.dispH, rot: m0.rot, orient: m0.orient, counter: m0.counter,
     mode: "win", navOpen: false,
     mini: null, miniPos: [0, 0], miniSide: initMiniSide(), miniRatio: initMiniRatio(),
     miniTapSeq: 0, miniDrag: null, rel: null,
     forward: false, releasing: false, drag: null, resize: null, resizeSeq: 0,
-    keyboardLock: null, lockTries: 0
+    keyboardLock: null, lockTries: 0, assertion: null,
+    reqOrient: 0, reqAt: 0, unsupportedOrient: 0, orientLog: ""
   };
   if (!attachScene(win, scene)) {
     var bad = win;
@@ -1618,6 +1780,8 @@ function teardownWindow(w, keepForeground) {
   w.drag = null;
   w.resize = null;
   w.resizeSeq = (w.resizeSeq || 0) + 1;
+  w.reqOrient = 0; w.reqAt = 0; w.unsupportedOrient = 0; w.orientLog = "";
+  if (w.assertion) { safe("rbsInv", function () { w.assertion.invalidate(); }); w.assertion = null; }
   removeView(w.group);
   stopPresenter(w.presenter);
   w.presenter = null;
@@ -1834,6 +1998,86 @@ safe("sceneHook", function () {
   });
 });
 
+// 场景设置对象的标识（给下面的 hook 判断是不是托管中的那个 App）
+function settingsIdentifier(obj) {
+  return safe("setId", function () {
+    if (!obj) return "";
+    var names = ["identifier", "_identifier", "_sceneIdentifier", "sceneIdentifier", "_bundleIdentifier", "persistentIdentifier", "_sceneID", "sceneID"];
+    for (var i = 0; i < names.length; i++) {
+      var sel = names[i];
+      var has = safe("setIdHas", function () { return !!obj.respondsToSelector_(sel); }, false);
+      if (!has) continue;
+      var v = safe("setIdCall", function () { return obj.call(sel); }, null);
+      if (v) return String(v);
+    }
+    var keys = ["_identifier", "_sceneIdentifier", "_bundleIdentifier"];
+    for (var k = 0; k < keys.length; k++) {
+      var vv = safe("setIdKvc", function () { return obj.valueForKey_(keys[k]); }, null);
+      if (vv) return String(vv);
+    }
+    return "";
+  }, "");
+}
+// iOS 26/27：系统还会直接对 UIMutableApplicationSceneSettings 调 setDeactivationReasons:（不经过 FBScene hook），
+// 托管 App 的设置副本上把非 0 的 deactivationReasons 挡成 0（照 MilkyWay 的做法）
+safe("settingsHook", function () {
+  if (!C("UIMutableApplicationSceneSettings")) return;
+  hook("UIMutableApplicationSceneSettings", "setDeactivationReasons:", function (self, orig, reasons) {
+    var w = win;
+    if (Number(reasons) !== 0 && active && w && !w.releasing && w.bundle) {
+      var id = settingsIdentifier(self);
+      if (id && id.indexOf(String(w.bundle)) >= 0) return orig(0);
+    }
+    return orig();
+  });
+});
+// iOS 26/27：_UISceneHostingActivationStateHostComponent 用 _foregroundAssertionCount 决定场景是否渲染，
+// 它独立于 FBScene.foreground / deactivationReasons。打开别的 App 时它会 setForeground:NO → 托管画面黑一下；
+// 这里是托管中的场景就挡回去。
+safe("actStateHook", function () {
+  if (!C("_UISceneHostingActivationStateHostComponent")) return;
+  hook("_UISceneHostingActivationStateHostComponent", "setForeground:", function (self, orig, fg) {
+    if (!fg && active) {
+      var w = win;
+      if (w && !w.releasing && w.scene) {
+        var match = safe("actMatch", function () {
+          if (!self.respondsToSelector_("hostScene")) return false;
+          var hs = self.hostScene();
+          if (!hs) return false;
+          if (hs.isEqual_(w.scene)) return true;
+          // 万一 hostScene 不是同一个对象实例，就按场景标识里是否带我们的 bundle 判断
+          var sid = "";
+          if (hs.respondsToSelector_("persistentIdentifier")) sid = String(hs.call("persistentIdentifier") || "");
+          if (!sid && hs.respondsToSelector_("identityToken")) {
+            var tok = hs.identityToken();
+            if (tok && tok.respondsToSelector_("identifier")) sid = String(tok.call("identifier") || "");
+          }
+          return !!(sid && sid.indexOf(String(w.bundle)) >= 0);
+        }, false);
+        if (match) return orig(true);
+      }
+    }
+    return orig();
+  });
+});
+// 周期性再推一次 foreground=YES（照 MilkyWay 的 keep-alive timer，约 1 秒一次）
+var lastFgPush = 0;
+function pushForeground(w) {
+  var now = Date.now();
+  if (now - lastFgPush < 900) return;
+  lastFgPush = now;
+  if (!w || w.releasing || !w.scene) return;
+  safe("pushFg", function () {
+    if (!w.scene.isValid()) return;
+    var cur = w.scene.settings();
+    if (!cur || !cur.respondsToSelector_("mutableCopy")) return;
+    var copy = cur.mutableCopy();
+    if (!copy) return;
+    patchActiveSettings(copy);
+    sceneUpdate(w.scene, copy);
+  });
+}
+
 // ---------- 维护循环 ----------
 function maintainWindow() {
   var w = win;
@@ -1849,16 +2093,26 @@ function maintainWindow() {
     return;
   }
   if (keepSceneActive(w.scene)) w.forward = true;
-  var sz = sceneSize(w.scene);
-  var cropNow = computeCrop(sz);
-  if (Math.abs(sz[0] - w.sceneSize[0]) > 0.5 || Math.abs(sz[1] - w.sceneSize[1]) > 0.5 || cropNow !== w.crop) {
-    refreshSceneMetrics(w);
+  pushForeground(w);
+  if (refreshSceneMetrics(w)) {
     if (w.pview) setFrame(w.pview, [0, 0, w.sceneSize[0], w.sceneSize[1]]);
     if (w.mode === "win" && !w.drag && !w.resize) {
       layoutWindow(w, frameFromRel(w), true);
       saveRel(w);
     }
-    log("[FloatWin] scene size " + Math.round(sz[0]) + "x" + Math.round(sz[1]));
+    log("[FloatWin] scene metrics " + Math.round(w.dispW) + "x" + Math.round(w.dispH) + (w.rot ? (" rot " + w.rot) : "") + " (" + w.bundle + ")");
+  }
+  // 请求的方向还没被 App 接受（异步生效，或 App 迟疑）→ 约 1 秒重试一次（同 MilkyWay followContentOrientation）
+  if (w.reqOrient && w.orient !== w.reqOrient && Date.now() - (w.reqAt || 0) > 900) {
+    applySceneOrientation(w, orientation.iface, true);
+    if (refreshSceneMetrics(w)) {
+      if (w.pview) setFrame(w.pview, [0, 0, w.sceneSize[0], w.sceneSize[1]]);
+      if (w.mode === "win" && !w.drag && !w.resize) {
+        layoutWindow(w, frameFromRel(w), true);
+        saveRel(w);
+      }
+      log("[FloatWin] scene followed " + w.orient + " for " + w.bundle);
+    }
   }
   if (Pbool("keyboard", true)) lockKeyboard(w);
   else if (w.keyboardLock) unlockKeyboard(w);
@@ -1913,10 +2167,13 @@ every(0.25, function () {
   if (!active || !stage) return;
   if (isLockScreen()) return;
   checkOrientation();
+  normalizeHost();
 });
 every(0.5, function () {
   if (!active) return;
   if (!ensureHost()) return;
+  normalizeHost();
+  ensureStageAttached();
   var ps = physScreen();
   if (!lastPhys || ps[2] !== lastPhys[2] || ps[3] !== lastPhys[3]) {
     lastPhys = ps;

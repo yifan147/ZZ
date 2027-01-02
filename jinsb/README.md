@@ -1,47 +1,227 @@
-# jinsb 插件源（FloatWin 悬浮小窗 3.0.2 · 完全按 vivo OriginOS 小窗机制 · 支持横屏）
+# FloatWin 悬浮小窗 3.0.3 · 完全按 vivo OriginOS 小窗机制 · jinsb 插件源
 
-- **jinsb 源地址（带版本，推荐）**：`https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin-3.0.2/jinsb/repo.json`
-- 跟随 main：`https://cdn.jsdelivr.net/gh/yifan147/ZZ@main/jinsb/repo.json`
-- 备用地址：`https://raw.githubusercontent.com/yifan147/ZZ/main/jinsb/repo.json`
-- 插件：**FloatWin 悬浮小窗**（`com.jinsb.floatwin` 3.0.2，`only: bar`，即非 Duo 设备）
+给 jinsb（iOS 27.0–27.2.1，Terminus 内核读写）用的**悬浮小窗**插件：贴在屏幕侧边的小白条直接往屏幕里侧滑就拉出应用面板，滑到图标上松手那个 App 就以**实时运行的真实画面**浮在当前 App 上方，按手机比例缩小显示，可触控、会刷新。
 
-> jsDelivr 对 `@main` 与被抓取过的旧标签有很长缓存且清不掉，所以每个版本用**全新标签名**。请用 `@floatwin-3.0.2`；`@floatwin-2.0.0`、`@floatwin-3.0.0`、`@floatwin-3.0.1` 是旧版内容，别再添加。
-> **3.0.2 修复**：关掉插件后屏幕又能滑了（关闭时隐藏宿主窗口，不再吞触摸）；小白条不用长按——直接往屏幕里侧滑拉出应用面板、滑到图标上松手即打开；打开别的 App 时小窗不再自动关闭；小窗四周加白色细边、顶部指示条恢复白底三点。
+> **3.0.3 修复版（本轮）**：① **手机横屏后界面不再消失**——修掉了两个根因：方向角表和 SpringBoard 写反了（3 应为 **+90°**、4 应为 **−90°**，3.0.2 写反后整套界面上下颠倒、小白条正好掉进顶部刘海区看不见）；以及把 iPhone App 场景（`interfaceOrientationMode = 100`，竖屏缓冲 + App 自己转内容）的 frame 硬改成横屏尺寸，导致系统不渲染/黑屏。现在按 MilkyWay 的做法：counter 模式场景**缓冲保持竖屏 390×844，只请求 `interfaceOrientation`，画面在小窗里旋转 −90°/+90° 显示**；另外每次巡检都会把被系统改过的宿主窗口（transform/frame/隐藏）自动掰回并重新挂回 stage。② **横屏自动跟随手机并自动重排**：手机物理方向优先（不管前台 App 是否锁竖屏），横过来整套界面和小窗立即按 844×390 重排；平放/未知（方向 0/5）保持当前方向，不会来回翻；只支持竖屏的 App 保持竖屏并收窄放进横屏屏幕里。③ **开小窗后点别的 App 不再时不时黑一下**：除了原有的 `FBScene updateSettings:` 拦截，照 MilkyWay 补齐了 iOS 26/27 的另外两道系统机制——`UIMutableApplicationSceneSettings setDeactivationReasons:` 与 `_UISceneHostingActivationStateHostComponent setForeground:`（渲染开关），再加 `RBSAssertion`（约 900ms 推一次前台、进程防挂起）。详细见下文「3.0.0 → 3.0.3 的变化」。
+> **3.0.2 修复版**：① **关掉插件后屏幕又能滑了**——jinsb 关闭开关后所有 hook 都会直接放行，`hitTest` 不再穿透，宿主窗口留着就会吞掉全屏触摸；现在关闭 / 禁用时宿主窗口一并隐藏，重新开启再显示；② **小白条不用长按**——直接往屏幕里侧滑，应用面板跟着手指出现，滑到图标上松手即打开该 App（松在空白处取消）；单击小白条仍可打开可滚动的应用面板；③ **打开别的 App 时小窗不再自动关闭**（删掉了「系统把托管场景拉到前台 / 前台 App 变化就释放小窗」的逻辑，只在用户主动操作时关闭）；④ 小窗外圈加了**白色细边**，顶部指示条恢复成**白底三点**（放大 / 缩小都保留白边）。
+> 3.0.1 是 3.0.0 的紧急修复版：全屏方向层 stage 会吞掉空白处触摸，给它加了触摸穿透；选择应用面板改成可滑动的图标网格；单击小白条打开面板。
+> 3.0.0 起是**彻底重写**：删掉了 2.0.0 里所有自创规则（左下角「↙」缩放圆钮、四档尺寸吸附、`edgeHang` 开关、图标按钮 ⤢/–/× 等），**只按 vivo OriginOS 官方小窗机制**做；并新增**横屏自动旋转**——手机横过来时整套悬浮界面（小白条、小窗、迷你小窗、选择面板、删除区、提示）跟着转成横屏重排，小窗里的 App 支持横屏也会跟着横过来。
+> 面向设备：iPhone 14（iPhone14,7）/ iOS 27.0（24A437），刘海屏 390×844pt，`only: "bar"`。
+> 当前版本：**3.0.3**（插件 id：`com.jinsb.floatwin`）。
+> 验证状态：脚本语法、压缩版语法、jinsb 源打包产物、模拟 SpringBoard 的逻辑测试（vivo 机制全流程 + 方向角表 3→+90°/4→−90° + **counter 场景横屏旋转显示与缓冲保持 390×844** + 非 counter 场景 frame 切换 + 仅竖屏 App 按方向掩码不请求 + 平放保持当前方向 + 宿主被旋转/挪动/隐藏后自动修复日志 `host geometry repaired`/`stage reattached` + `RBSAssertion` 获取/失效 + `setDeactivationReasons:`/`setForeground:` 拦截 + keep-alive 前台推送 + 触摸穿透 + 小白条直接侧滑拖选 + 打开别的 App 不关小窗 + 关掉插件隐藏宿主窗口）全部通过；**尚未真机验证**（counter 旋转的屏幕视觉方向、RBS/保活是否有副作用需真机确认），第一次装请先备份手机。
 
-在 jinsb 底部「源」→ 右上角 `+` → 粘贴上面地址 → 刷新 → 安装或更新 → 回日志页点「注入」。
+## 交互（3.0.3 · 对照 vivo 官方小窗机制）
 
-## 用法（3.0.2 · vivo OriginOS 小窗机制）
-
-- 屏幕侧边白色**小白条**（默认贴右）：上下拖动可移动它（位置会记住）；设置里可换到左边。
-- **按住小白条直接往屏幕里侧滑**（不用长按）：应用面板跟着手指出现，滑到某个图标上会高亮，**松手即打开该 App 的小窗**；松在空白处取消。
-- **单击小白条**：弹出可滑动的应用图标网格，点一个 App（不能选当前前台 App）打开小窗；点面板外空白或 × 关闭。
-- 屏幕空白处（没有小白条/小窗/面板的地方）触摸穿透，照常操作桌面和下面的 App。
-- 小窗内容铺满圆角窗口（无标题栏），四周一圈白色细边；顶部正中**白底三个小点**：
-  - **点一下** → 展开三个白底胶囊按钮：**关闭**（红字）/ **放大**（全屏）/ **缩小**（迷你小窗）；再点小点或点窗口内容收起；
-  - **按住它拖动** → 自由移动小窗；
-  - 拖到**屏幕底部**（靠近出现红色「松手关闭小窗」条并变亮）松手 → 关闭，App 回后台；
-  - 拖到**屏幕左 / 右边缘**松手 → **侧边挂起**成迷你小窗（恒开）。
-- **迷你小窗**（54pt 白圆 + App 图标，贴边）：**单击**放大恢复原大小；**双击**全屏打开；按住可拖动，松手自动吸到最近的左右边。
-- 按住小窗**左 / 右 / 下边沿**拖动 → 等比缩放：
-  - 缩到**最小极限**再往里拉 16pt 松手 → 迷你小窗（恢复时回到缩放前的位置与大小）；
-  - 放到**最大极限**再往外拉 16pt 松手 → 全屏；
-  - 放到最大极限后**继续外拉并停顿约 0.6s** → 直接全屏。
-- **打开别的 App 时小窗保持不动**，不会自动关闭（3.0.2）；要全屏请点「放大」或拉到最大极限。
-- **关掉 jinsb 里的插件开关**：清掉全部悬浮 UI 并隐藏宿主窗口，桌面和 App 照常可滑（3.0.2 修复）。
-- 2.0.0 里自创的左下角「↙」圆钮、四档尺寸吸附、`edgeHang` 开关、图标按钮全部删除，只保留 vivo 机制。
-- **横屏**：手机横过来时整套界面（小白条、小窗、迷你小窗、面板、删除区、提示）自动转成 844×390 逻辑屏并重排；小窗里支持横屏的 App 会跟着横屏（`scene orientation 3 frame 844x390`），只支持竖屏的 App（微信等）保持竖屏画面缩进横屏屏幕里（`scene refused orientation 3`）；转回竖屏自动恢复。设置项 `rotate` 可关掉横屏自动旋转。
-- 设置项：启用、显示侧边小白条、小白条贴左、小白条位置、横屏时跟随手机自动旋转、键盘焦点锁定给小窗 App。
-
-## 注意
-
-- 适配 iPhone 14（iPhone14,7）/ iOS 27.0（24A437），390×844pt 刘海屏，`only: "bar"`。
-- 尚未真机验证（特别是「让托管场景横屏」这一步）；第一次装请先备份手机，横屏异常时先关闭设置里的 `rotate`，把 `[FloatWin]` 开头的日志发出来。
-- 重启 / 注销桌面后需要重新打开 jinsb 注入；请留在 iOS 27.0，不要升级。
-- 预期日志：`[FloatWin] 3.0.2 loaded on iPhone14,7 27.0`、`[FloatWin] stage ready`、`[FloatWin] host ready 390x844 (portrait 390x844)`、`[FloatWin] handle ready`；横屏时 `[FloatWin] orientation 3 landscape 844x390`。
-
-## 文件说明
-
-| 路径 | 说明 |
+| 操作 | 效果（vivo 机制） |
 |---|---|
-| `repo.json` | 单文件内联源（压缩脚本、图标、prefs 都在里面），jinsb 直接读这个 |
-| `source.json` + `icon.png` + `tweaks/FloatWin/` | 可读源码（`tweak.js`），改完用 jinsb 的 `tools/make_source.py --inline` 重新生成 |
+| 屏幕侧边的**白色小白条**（默认贴右，约 8×54pt） | 上下拖动移动位置，位置会记住 |
+| **按住小白条直接往屏幕里侧滑**（不用长按，往里滑 ≥24pt 面板就出现） | **vivo 侧边栏方式**：应用面板跟着手指出现（变暗、不滚动），继续滑到某个图标上会高亮；**松手即打开该 App 的小窗**；松在空白处取消并收起面板 |
+| **单击小白条** | 打开可滚动的应用面板（网格，竖屏 4 列 / 横屏 5 列），点图标打开小窗，点面板外空白或 × 关闭 |
+| 侧滑选择时手指接近网格上下边缘 | 网格自动滚动，方便选到下面的 App |
+| 屏幕空白处（没有小白条/小窗/面板的地方） | **触摸穿透**，照常点桌面和下面的 App |
+| 小窗**内容铺满圆角窗口**（白底、22pt 圆角、阴影），**四周一圈 2.5pt 白色细边**（放大 / 缩小都保留），顶部状态栏区域裁掉 | 真实运行中的 App 画面，无标题栏；可点、可滑、可打字 |
+| 小窗**顶部正中三个小点**（40×18pt **白底胶囊**、深色三点） | **点一下**展开三个白底胶囊按钮：**关闭**（红字）/ **放大** / **缩小**；再点小点或点窗口内容收起 |
+| **按住指示条拖动** | 自由移动小窗（限制在安全区） |
+| 拖到**底部**（靠近底部 190pt 内出现红色「松手关闭小窗」条，进入底部 90pt 内变亮）松手 | **关闭**小窗，App 回后台 |
+| 拖到**屏幕左 / 右边缘**松手 | **侧边挂起**：收成迷你小窗吸在那一边（恒开，没有开关） |
+| **迷你小窗**（54pt 白圆 + App 图标，贴边） | **单击 → 放大恢复**原大小小窗；**双击 → 全屏打开 App**；按住可拖动、松手自动吸到最近的左右边，位置会记住 |
+| 按住小窗**左 / 右 / 下边沿**拖动 | 等比缩放（拖右→左上不动；拖左→右上不动；拖下→顶部不动） |
+| 缩到**最小极限**（34% 屏宽）后继续往里拉超过 16pt 松手 | 变成**迷你小窗**（挂起；恢复时回到缩放前的位置与大小） |
+| 放到**最大极限**（93% 屏宽，且不超过可用宽度）后继续往外拉超过 16pt 松手 | **全屏**打开 App（释放小窗） |
+| 放到最大极限后**继续外拉并停顿约 0.6s**（vivo 独有） | 不用松手，直接**全屏** |
+| 顶部「关闭」按钮 | 关闭小窗，App 回后台 |
+| 顶部「放大」按钮 | 全屏打开 App（释放小窗） |
+| 顶部「缩小」按钮 | 收成迷你小窗（贴边） |
+| 面板 / 小窗之外的空白点一下 | 收起按钮 / 关闭面板 |
+| 在桌面 / 别的 App 里打开另一个 App | **小窗保持不动、不会自动关闭**（3.0.2），且持续被推回前台、不黑一下（3.0.3） |
+| 关掉 jinsb 里的插件总开关 | 清理全部悬浮 UI **并隐藏宿主窗口**，桌面和 App 照常滑动（3.0.2 修复） |
+
+小窗是真实运行中的 App 场景（`FBScene` 经 `uiPresentationManager` 托管），不是截图；默认把键盘焦点锁定给小窗 App（设置里可关）。
+
+## 3.0.0 → 3.0.3 的变化
+
+**3.0.3 修复（横屏消失 + 横屏跟随 + 黑一下）：**
+- **横屏消失根因 ① 方向角写反**：`infoFor()` 原来 3 → −90°、4 → +90°，与 SpringBoard 的 `SBFTransformFromOrientationToOrientation` / MilkyWay 的 `MWPassthroughWindow` 表相反（3 → **+90°**、4 → **−90°**）。写反后整套 stage 上下颠倒，小白条落到刘海那一边看不见，看起来就是「横屏自动消失」。现已改正。
+- **横屏消失根因 ② 把 counter 场景 frame 硬改横屏**：iPhone App 的托管场景是 `interfaceOrientationMode = 100`（竖屏缓冲 390×844 + App 自己在里面转内容），SpringBoard 的 `SBDeviceApplicationSceneView` 会对它做 counter rotation。3.0.2 直接 `setFrame:` 成 844×390 会让这种场景不渲染/黑屏。现在照 MilkyWay：**counter 模式不改场景缓冲尺寸**，只把 `interfaceOrientation` 请求成 3/4，再在小窗里把 390×844 的缓冲反向旋转（3 → −90°、4 → +90°）并缩放显示；非 counter 场景才把 frame 调成 844×390。
+- **只请求 App 支持的方向**：请求前先读 `clientSettings.supportedInterfaceOrientations` 位掩码，不支持就不去请求（例如只支持竖屏的 App 日志只出现一次 `scene unsupported orientation 3 for ...`，画面保持竖屏缩进横屏里）；请求是异步的，不立刻判「被拒」，实际画的方向每次巡检按 `clientSettings.interfaceOrientation` 读取，约 1 秒没跟上再重试（同 MilkyWay 的 `followContentOrientation`）。
+- **宿主窗口自动修复**：每次 0.25s / 0.5s 巡检都 `normalizeHost()`：宿主窗口被系统加了 transform、改了 frame 或被隐藏，立刻掰回单位矩阵 + 全屏物理尺寸 + 显示，日志 `host geometry repaired`；stage 被从宿主窗口摘掉会 `holder.addSubview_(stage)` 重新挂回，日志 `stage reattached`。
+- **平放不来回翻**：`readOrientation()` 一旦收到过有效设备方向（1–4），之后方向为 0/5（平放/未知）时保持当前方向，不再被系统界面方向拉回竖屏；只有从未收到过有效方向时才退回 `UIApplication.activeInterfaceOrientation` / 宿主场景方向。
+- **黑一下的另外两道系统机制**：
+  - `UIMutableApplicationSceneSettings setDeactivationReasons:` hook：iOS 26/27 会直接给设置对象写非 0 的失活原因；匹配到托管 App 的场景标识就把 `reasons` 改成 0（其它场景原样放行）。
+  - `_UISceneHostingActivationStateHostComponent setForeground:` hook：这个组件用 `_foregroundAssertionCount` 单独决定场景是否渲染，即使 `FBScene.foreground = YES`、失活原因为 0，它 `setForeground:NO` 也会让画面停掉/黑一下；匹配到托管场景（`hostScene` 同一对象或标识包含 bundle id）就挡回 `YES`。
+  - `RBSAssertion`：打开小窗时给托管 App 进程挂 `RBSLegacyAttribute`（reason 7，flags `1<<0|1<<1|1<<3|1<<5`，同 MilkyWay），防内核挂起/降频；关窗 / 全屏 / 插件总开关关闭时 `invalidate()`。
+  - keep-alive：`maintainWindow()` 每约 900ms 把托管场景的 settings 复制一份、强制 `foreground = YES / occluded = NO / deactivationReasons = 0` 再 `updateSettings:`（同 MilkyWay 的 1s 定时）。
+- **场景指标刷新**：`maintainWindow()` 用 `refreshSceneMetrics()` 检测缓冲尺寸 / 方向 / 裁剪 / 显示尺寸 / 旋转角是否变化，变化才重排并打印 `scene metrics 844x390 rot -90 (bundle)`。
+- 3.0.2 的功能全部保留：直接侧滑拖选松手即开、开别的 App 不自动关窗、白边 + 白底三点、关掉插件隐藏宿主窗口、触摸穿透等。
+
+**3.0.2 修复：**
+- 关掉插件后屏幕滑不动：jinsb 关闭开关时会跳过脚本里的 hook（`hitTest` 不再返回 nil 穿透），而宿主窗口还盖在最上层 → 全屏触摸被吞。现在 `disableAll()` 里把宿主窗口 `setHidden:YES`，重新开启时 `ensureHost()` 再显示；每次 `ensureHost()` 命中已有宿主窗口也会重新显示一次。
+- 小白条改成**直接侧滑拖选**：删掉长按手势（`handle.pull`）与原来的「只上下移动」pan，合成一个 pan（`handle.drag`）：横向位移 ≥24pt 且大于纵向 → 拉出面板进入拖选模式（面板禁止滚动，手指所在图标高亮），松手在高亮图标上 → `openWindow` 直接打开，松在空白 → 取消；纵向位移为主 → 移动小白条。单击仍打开可滚动面板。
+- 打开别的 App 时小窗不再自动关闭：删掉 `SpringBoard frontDisplayDidChange:` hook、`checkFrontApp()` 轮询和 `FBScene updateSettings:` 里的「全屏接管就释放」判定（托管场景的 frame 本来就是全屏尺寸，任何前台更新都会误判成接管 → 打开别的 App 就把小窗关掉）；只保留把后台更新改回前台的逻辑。
+- 外观：窗口加 2.5pt 白色圆角细边（`rim`，随窗口尺寸更新，放大 / 缩小都在）；顶部指示条恢复为白底（`white 0.94`）+ 深色三点，带阴影。
+- 关掉插件后日志会多 `disabled`，重新开启会重新出现 `host ready` / `handle ready`（宿主窗口复用，不重新建）。
+
+**删掉的 2.0.0 自创规则：**
+- 左下角「↙」缩放圆钮 —— 删除；缩放只靠托左/右/下边沿（vivo 方式）。
+- 四档尺寸吸附（`SIZE_LEVELS`）—— 删除；缩放改为连续自由尺寸。
+- `edgeHang` 开关 —— 删除；边缘挂起恒开。
+- 图标按钮（⤢ 全屏 / – 最小化 / × 关闭）—— 换成 vivo 的「三个小点 → 关闭 / 放大 / 缩小」白底胶囊文字按钮。
+- 旧的标题栏、菜单与相关逻辑一并清掉。
+
+**3.0.1 修复与调整（仍保留）：**
+- 修复屏幕点不动：方向层 stage 是铺满全屏的普通视图，默认会把空白处触摸算成命中自己；现在 hook 宿主窗口（`SBFTouchPassThroughWindow`）的 `hitTest:withEvent:`，命中的是 stage 自身（空白）时返回 nil，触摸穿透到下面；命中控件时原样保留。
+- 选择应用面板：从「4×5 网格 + 底部翻页」改为 **UIScrollView 纵向滚动网格**（竖屏 4 列 / 横屏 5 列，图标更大），点空白 / × 关闭。
+- **单击小白条**直接打开面板（原有“长按后往屏幕里滑”保留；拖动仍只移动位置）。
+- 触摸穿透是窗口级 hook，只在每次触摸时触发，开销很小；tweak 关闭时自动透传（3.0.2 起关闭时会同时隐藏宿主窗口，不再依赖 hook 透传）。
+
+**新增（横屏自动旋转）：**
+- 整套悬浮界面放在一个**方向层 `stage`** 上：竖屏时就是 390×844 的逻辑屏；手机横屏（界面方向 3/4）时 `stage` 变成 **844×390** 逻辑屏并绕中心旋转 ±90°，所有控件按逻辑屏坐标重新排版。
+- 横屏安全区：左右各 47pt（刘海在侧边）、顶部 6pt、底部 21pt（Home 指示条）。
+- 小窗位置/大小用**相对比例**（相对逻辑屏宽高）记住：竖屏 → 横屏 → 竖屏、挂起 → 恢复、关闭 → 重开，都按比例落在差不多的位置和大小。
+- 小窗里的 App：支持横屏的（抖音、Safari、信息等）会尝试把托管场景切到横屏、内容 844×390 铺满小窗；只支持竖屏的（微信、Instagram 等）场景拒绝后自动回退，画面保持竖屏内容，小窗按横屏里的可用高度收窄放进屏内（最窄到 90pt）。
+- 小白条、迷你小窗、删除区、选择面板（横屏卡片自适应 5×4 网格）、提示条全部跟着横屏逻辑坐标重排。
+- 新设置项 `rotate`（默认开）：关掉后横屏时整套界面仍按竖屏排版。
+
+## 文件结构
+
+```
+source.json                          源名称、描述、图标
+icon.png                             源图标
+tweaks/FloatWin/package.json         插件信息与设置项（v3.0.3）
+tweaks/FloatWin/tweak.js             插件脚本源码（在 SpringBoard 里运行）
+tweaks/FloatWin/icon.png             插件图标
+public/                              打包好的源（多文件版，内嵌压缩脚本）
+├── repo.json
+├── icon.png
+├── icons/com.jinsb.floatwin.png
+└── packages/com.jinsb.floatwin-3.0.3.json
+FloatWin-inline-repo.json            单文件内联源（内嵌压缩脚本）
+```
+
+## 已推送到 `yifan147/ZZ` 的 `jinsb/` 目录
+
+仓库里：`jinsb/repo.json`（压缩过的单文件内联源，3.0.3）、`jinsb/source.json`、`jinsb/tweaks/FloatWin/`（可读源码 + package.json）、`jinsb/README.md`。标签 **`floatwin-3.0.3`**。
+
+**源地址（推荐用带版本的，jsDelivr 立即生效）：**
+
+```
+https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin-3.0.3/jinsb/repo.json
+```
+
+> jsDelivr 对 `@main` 与被抓取过的旧 tag 地址有很长缓存且清不掉，所以每个版本用**全新 tag 名**；`@floatwin-2.0.0`、`@floatwin-3.0.0`、`@floatwin-3.0.1`、`@floatwin-3.0.2` 是旧版内容，别再添加。
+> `@main` 地址（可能滞后半天）：`https://cdn.jsdelivr.net/gh/yifan147/ZZ@main/jinsb/repo.json`
+> raw 备用：`https://raw.githubusercontent.com/yifan147/ZZ/main/jinsb/repo.json`
+
+## 升级步骤（3.0.2 → 3.0.3，或旧版直接升级）
+
+1. 先备份（至少 iCloud / 电脑备份一次；本插件不写系统分区，但旧小窗可能还在屏幕上）。
+2. 在 jinsb 里删掉旧源（`@floatwin-2.0.0`、`@floatwin-3.0.0`、`@floatwin-3.0.1`、`@floatwin-3.0.2`），`+` 添加 `https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin-3.0.3/jinsb/repo.json` → 刷新，看到 **FloatWin 悬浮小窗 3.0.3**。
+3. 安装 / 更新；确认设置里「启用 FloatWin 悬浮小窗」「横屏时跟随手机自动旋转」是开的。
+4. 回「日志」页点「注入」。如果旧版小窗/小白条还在屏幕上（旧脚本实例没退），先重启手机再注入一次最稳；旧版残留的 hook 只有重启/注销后才彻底清掉，建议这次直接重启一次再注入。
+5. 注入后日志应出现 `[FloatWin] 3.0.3 loaded on iPhone14,7 27.0`、`[FloatWin] stage ready`、`[FloatWin] host ready 390x844 (portrait 390x844)`、`[FloatWin] handle ready`。
+
+## 使用步骤（真机）
+
+1. 确认 jinsb 2.6.0 已就位：打开 jinsb → 日志页点「注入」。
+2. 注入后屏幕侧边出现白色小白条（默认右侧居中）。
+3. **按住小白条直接往屏幕里侧滑** → 应用面板跟着手指出现，滑到图标上松手即打开该 App；松在空白取消。**单击小白条**也能打开可滚动的应用网格；上下拖小白条可换位置。
+4. 小窗出现后：
+   - 点顶部中间三个小点 → **关闭 / 放大 / 缩小**；
+   - 按住三个小点拖动 → 移动小窗；拖到底部红色提示条松手 → 关闭；拖到左/右边缘松手 → 迷你小窗；
+   - 按住左/右/下边沿拖动 → 缩放；缩到最小再拉超过 16pt 松手 → 迷你；放到最大再拉超过 16pt 松手 → 全屏；放到最大继续拉**停住**约 0.6s → 直接全屏；
+   - 迷你小窗：单击恢复、双击全屏、拖动吸边。
+5. 把手机横过来：整套界面随手机转成横屏并自动重排（小白条贴逻辑右侧、小窗保持相对位置）；小窗里的 App 支持横屏的（抖音、信息等）画面跟着横过来，只支持竖屏的（微信等）保持竖屏并自动收窄放进横屏屏幕里。转回竖屏自动恢复；手机平放时保持当前方向不来回翻。
+6. 预期日志（`[FloatWin]` 前缀，节选）：
+
+   ```
+   [FloatWin] 3.0.3 loaded on iPhone14,7 27.0
+   [FloatWin] stage ready
+   [FloatWin] host ready 390x844 (portrait 390x844)
+   [FloatWin] handle ready
+   [FloatWin] app list: N
+   [FloatWin] picker opened (N apps, drag select)
+   [FloatWin] picker opened (N apps)
+   [FloatWin] layout 218x446 at 10,53
+   [FloatWin] opened com.ss.iphone.ugc.Aweme 218x446
+   [FloatWin] scene orientation 1 (counter) for com.ss.iphone.ugc.Aweme
+   [FloatWin] nav opened
+   [FloatWin] fullscreen com.ss.iphone.ugc.Aweme (button)
+   [FloatWin] minimized com.ss.iphone.ugc.Aweme -> side 1
+   [FloatWin] restored com.ss.iphone.ugc.Aweme 218x446
+   [FloatWin] mini moved side 0
+   [FloatWin] drag start
+   [FloatWin] moved to 110,195
+   [FloatWin] dropped in delete zone
+   [FloatWin] closed com.ss.iphone.ugc.Aweme
+   [FloatWin] hung on side 0
+   [FloatWin] resize start (right) w=218
+   [FloatWin] resized to 262x536 (right)
+   [FloatWin] resize past min -> mini
+   [FloatWin] resize past max -> fullscreen
+   [FloatWin] held at max -> fullscreen
+   [FloatWin] orientation 3 landscape 844x390
+   [FloatWin] scene orientation 3 (counter) for com.ss.iphone.ugc.Aweme
+   [FloatWin] scene metrics 844x390 rot -90 (com.ss.iphone.ugc.Aweme)
+   [FloatWin] scene unsupported orientation 3 for com.tencent.xin
+   [FloatWin] orientation 1 portrait 390x844
+   [FloatWin] scene orientation 1 (counter) for com.ss.iphone.ugc.Aweme
+   [FloatWin] scene metrics 390x797 (com.ss.iphone.ugc.Aweme)
+   [FloatWin] closed com.ss.iphone.ugc.Aweme (to fullscreen)
+   [FloatWin] handle moved to y=451
+   [FloatWin] disabled
+   ```
+   若触发自动修复还会看到 `[FloatWin] host geometry repaired` 或 `[FloatWin] stage reattached`（出现说明系统动过宿主窗口，已被掰回）。
+
+没有 `3.0.3 loaded` 就是没注入成功；出现 `presenter failed` / `gesture target unavailable` / 画面倒立 / 仍闪烁 / 卡顿 / 注销，把 `[FloatWin]` 日志整段发我。
+
+## 设置项
+
+| 设置 | 默认 | 说明 |
+|---|---|---|
+| 启用 FloatWin 悬浮小窗 | 开 | 总开关，关掉即清理全部 UI 并隐藏宿主窗口（桌面、App 照常可滑） |
+| 显示侧边小白条 | 开 | 关掉后不显示小白条（已开的小窗不受影响） |
+| 小白条贴在屏幕左侧 | 关 | 打开后小白条贴左，否则贴右 |
+| 小白条的位置 | 50 | 0 顶部 ~ 100 底部；拖动小白条时自动写回 |
+| 横屏时跟随手机自动旋转 | 开 | 整套界面与小窗一起横过来；关掉后横屏仍按竖屏排版 |
+| 键盘焦点锁定给小窗 App | 开 | 在小窗里打字时把键盘焦点给小窗；游戏/键盘异常时可关掉试 |
+
+（迷你小窗上次吸附的左右侧与高度会记在 `miniSide` / `miniY` 两个隐藏项里，不用手动改。）
+
+## 尺寸
+
+- 默认宽度 = 逻辑屏宽的 56%：竖屏 218.4pt（高约 446pt）；横屏 473pt（高约 218pt）。
+- 缩放连续：宽度限制在 34%（竖屏 132.6pt / 横屏 287pt）到 93%（竖屏 362.7pt / 横屏最多可用宽 750pt）之间；高度按比例跟随。
+- 超过最小 / 最大极限 16pt 松手才触发「迷你 / 全屏」；最大极限再往外拉超过 6pt 并保持 0.6s 触发全屏（中途继续拉或松手会重新判定）。
+- 高度超过可用区域时自动变窄，保持在安全区内（竖屏顶部 47pt、底部 34pt；横屏左右 47pt、顶 6pt、底 21pt）。
+
+## 已知限制与排错
+
+- **尚未真机验证**：逻辑是在模拟 SpringBoard 上跑通的；第一次装建议先备份，再逐项试。
+- **小白条侧滑拖选**依赖手势持续跟踪手指：面板在拖出瞬间盖在小白条上面，但触摸仍归小白条上的 pan 手势；如果真机上松手没打开或高亮不跟手，把 `[FloatWin] picker opened (... drag select)` / `handle moved` 日志发我，可先用「单击小白条 → 点图标」的方式。
+- **触摸穿透**：靠 hook 宿主窗口 `SBFTouchPassThroughWindow` 的 `hitTest:withEvent:` 实现——命中 stage 空白时返回 nil。**关闭插件 / 禁用时宿主窗口会被隐藏**（3.0.2），所以关掉后不需要 hook 也能正常滑动；如果开着插件时屏幕空白处点不动，先在设置里关掉「启用 FloatWin 悬浮小窗」应急，再在日志里搜 `hitTest` 看有没有 `[HOOK] ... hook skipped`，把日志发我。
+- **横屏画面方向是靠 counter 旋转对齐的**：iPhone App 场景是竖屏缓冲 + App 自己转内容（`interfaceOrientationMode = 100`）；本插件按 MilkyWay 的结论把缓冲反向旋转（3 → −90°、4 → +90°）显示。真机上如果出现「横屏时小窗里的 App 画面倒着 / 转向反了」，或「横屏后小白条/小窗位置不对」，请把 `orientation 3 landscape 844x390`、`scene orientation ... (counter)`、`scene metrics ... rot ...` 这几行日志发我（若只是整个悬浮界面方向不对，同样发这几行）；应急可以先关掉设置里的「横屏时跟随手机自动旋转」用竖屏排版。
+- **横屏让 App 跟过来是尽力而为**：请求前查 `supportedInterfaceOrientations`，只支持竖屏的 App 不会去请求（日志 `scene unsupported orientation 3 for ...`，正常现象）；App 支持但内部锁竖屏时可能保持竖屏画面（日志会显示 `(want 3)` 并在约 1 秒后重试）；极端情况下画面黑屏/卡住，请把日志发我并关掉 `rotate`。
+- 横屏安全区的 47 / 6 / 21 是按 iPhone 14 刘海屏估算写死的。
+- 手机平放 / 方向未知（0、5）：只要之前收到过有效方向（1–4），就保持当前方向不来回翻；只有在从未收到过有效方向时才退回系统界面方向 / 宿主场景方向。
+- 内容顶部裁掉了 47pt（竖屏状态栏区域），个别把内容画到屏幕最顶上的 App（全屏视频/游戏）顶部会少一小条，这是为了贴近 vivo 小窗的铺满效果。
+- 左/右/下边缘各有 12pt 透明拖拽热区（横屏同样 12pt），会吃掉贴着边缘 12pt 内的点击（小窗里的返回手势可能被左边缘缩放占用）。
+- 顶部正中的指示条热区（66×30pt）会盖住 App 导航栏中间的一小块；其他位置不受影响。
+- 如果日志出现 `[FloatWin] presenter failed for ...`：系统拒绝了场景托管，看完整日志；重试一次或换个 App 对比。
+- 如果日志出现 `gesture target unavailable`：没找到 `SBCaptureHardwareButton`，手势全部失效，把日志发我。
+- 如果小白条侧滑没反应：确认 jinsb 还在运行、插件开关是开的；日志应有 `[FloatWin] handle ready`。
+- 不能选当前正在用的前台 App；目标 App 已在小窗里会提示「已经在小窗中」（迷你状态下会直接恢复）。
+- 打开别的 App（或系统试图把托管 App 拉到前台）时，小窗保持不动、不会自动关闭（3.0.2）；3.0.3 起还会用 `setDeactivationReasons:` / `_UISceneHostingActivationStateHostComponent setForeground:` 两个 hook + `RBSAssertion` + 每约 0.9s 推一次前台来防止画面被停掉/黑一下。如果真机上仍偶尔黑一下或耗电明显增加，请把日志发我；应急可在设置里关掉总开关（宿主窗口和 RBS 断言都会清掉）。
+- 重启 / respring 后和其他 jinsb 插件一样失效，需要重新注入；继续留在 **iOS 27.0**，不要升级（27.2 beta 3 起已修复 Terminus 使用的漏洞）。
+- 之前会话里那条旧的 GitHub token 建议去 GitHub → Settings → Developer settings → Personal access tokens 里 Revoke 掉，换细粒度 token。
+
+## 改脚本后如何重新打包
+
+```bash
+npx esbuild tweaks/FloatWin/tweak.js --minify --target=es2017 --outfile=/tmp/fw.min.js
+# 把压缩后的 tweak.js 放进临时源目录（不动可读源码），再生成：
+python3 make_source.py /tmp/fw_src -o public                    # 生成 public/repo.json 等（多文件版，脚本用压缩版）
+python3 make_source.py /tmp/fw_src --inline FloatWin-inline-repo.json   # 生成单文件内联源
+# 删掉 public/packages 里旧版本的 json
+```
+
+（`make_source.py` 来自 jinsb 2.6.0 的 `tools/make_source.py`；`/tmp/fw_src` = `source.json` + `icon.png` + `tweaks/FloatWin/{package.json,icon.png,tweak.js(压缩版)}`。）
