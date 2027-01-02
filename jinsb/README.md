@@ -86,7 +86,7 @@
 - **防黑屏**：`showShield()` 显示中再次请求按 `shieldSeq` 续期（token 带序号，旧超时失效；<60ms 内重复合并）；锁屏分支隐藏提示条。
 - **状态清理**：`disableAll()` 额外清 `handleDrag / handlePill / delShown / rotHidHost / rotHoldUntil`；`ensureHandle()` 关闭小白条时清 `handlePill / handleDrag`；`every(0.5)` 在 `!handleView` 时 `ensureHandle()` 自愈；`onPrefs` 迷你模式 `layoutMini()`。
 - **缓存 / 节能**：`C()` 缓存失败 60s（`clsMissAt`）；`isLockScreen()` 150ms 短缓存（`lockAt/lockVal/lockKnown`）；`frontAppBundle()` 150ms 短缓存（`frontAt/frontVal/frontKnown`，`openWindow()` 打开前清缓存强制读最新）；`allApps()` 30s 过期（`appsAt`）；`iconFor()` 失败不写缓存；`applySceneOrientation()` 的 `pendingAsk` 窗口随 `reqTries` 4s → 最长 16s 退避，`curO === want` 时清零。
-- **固定源链接不变**：`https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin/jinsb/floatwin.json`。
+- **源地址**：从 3.3.1 起改用版本标签地址 `https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin-3.3.1/jinsb/floatwin.json`（分支别名 `@floatwin` 的解析缓存约 12 小时，本次发布时四个节点仍停在 3.3.0；同一文件走标签路径四个节点立刻都是 3.3.1 且脚本逐字节一致，详见下方「固定源地址」）。
 
 **3.3.0 优化（低占用 / 高流畅 / 稳定 / 省电，不改交互）：**
 - **缓存层**：`C()`（类对象）与 `shared()`（系统单例）缓存结果；新增 `tickCached()` / `beginTick()` / `endTick()`：两个巡检定时器各自在回调开始建一个 `tickCache`、`finally` 里清掉，同一周期内的 `physScreen()` / `uiInterfaceOrientation()` / `frontAppBundle()` / `isLockScreen()` 只跨桥读一次（回调外不缓存，直接调用仍然是实时读数）；`baseInsets()` 按 `orientation.iface|rot|w x h` 缓存。
@@ -218,23 +218,23 @@ FloatWin-inline-repo.json            单文件内联源（内嵌压缩脚本）
 
 ## 已推送到 `yifan147/ZZ` 的 `jinsb/` 目录
 
-仓库里：`jinsb/floatwin.json`（压缩过的单文件内联源，固定入口，3.3.1；`repo.json` 为同内容兼容文件）、`jinsb/source.json`、`jinsb/tweaks/FloatWin/`（可读源码 + package.json）、`jinsb/README.md`。
+仓库里：`jinsb/floatwin.json`（压缩过的单文件内联源，当前入口，3.3.1；`repo.json` 为同内容兼容文件）、`jinsb/source.json`、`jinsb/tweaks/FloatWin/`（可读源码 + package.json）、`jinsb/README.md`。
 
-**固定源地址（只用这一个，以后不换）：**
+**当前源地址（3.3.1，只用这一个）：**
 
 ```
-https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin/jinsb/floatwin.json
+https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin-3.3.1/jinsb/floatwin.json
 ```
 
-> 地址固定指向仓库的 `floatwin` 分支（该分支始终跟最新版本同步，由 `main` 快进更新）：以后每次更新只要把新内容推到 `floatwin` 分支并清一次该地址的 jsDelivr 缓存，**这个源地址永远不用换**（发布时已校验在线内容与压缩脚本逐字节一致）；jinsb 里**只保留这一个源就行**，更新时点刷新；以后加别的插件也是往这个源的 `packages` 里加，不用新增源。
-> （3.2.0 发布时发现 jsDelivr 对不带分支的无版本地址 `.../ZZ/jinsb/repo.json` 缓存了一个旧清单清不掉，所以把固定入口定到 `@floatwin` 分支；3.3.0 发布时同一问题又出现在 `@floatwin/jinsb/repo.json` 这个文件名上——purge 返回完成但各节点仍一直返回 3.2.0，而同分支下新文件名 `jinsb/floatwin.json` 清理后四个节点（cdn / fastly / gcore / testingcf）都能立即拿到 3.3.0 且内嵌脚本与压缩版逐字节一致，所以固定入口改为 `...@floatwin/jinsb/floatwin.json`。**请把 jinsb 里 3.2.0 的旧地址换成下面这一个**，以后 `floatwin` 分支 + `floatwin.json` 这个地址不再变。）
-> raw 备用（直连 main、不走 jsDelivr 缓存，网络能访问 GitHub raw 时可用）：`https://raw.githubusercontent.com/yifan147/ZZ/floatwin/jinsb/floatwin.json`
-> 以前的 `@floatwin-*` 带 tag 地址（2.0.0 ~ 3.0.9b）都是旧内容，统一删掉换成上面这一个。
+> 从 3.3.1 起改用**版本标签地址**：每版发布同时打 `3.3.1` 与 `floatwin-3.3.1` 两个标签，升级时把地址里的 `@floatwin-3.3.1` 换成新版本号即可。标签内容不可变、不会像分支地址那样被缓存卡在旧版——发布时已在 cdn / fastly / gcore / testingcf 四个节点逐一校验：返回 3.3.1，且内嵌脚本与压缩版逐字节一致（sha256 `09a2c7822d99…`，79573 字节）。
+> 为什么不再用 `@floatwin` 分支地址：3.3.0 时把固定入口定在 `.../ZZ@floatwin/jinsb/floatwin.json`，但 3.3.1 发布时实测 jsDelivr 对**分支别名**的解析缓存约 12 小时——purge 了文件、分支、仓库三级并等待后，四个节点仍返回 3.3.0；同一份文件改用标签路径 `@floatwin-3.3.1`，四个节点立刻都返回 3.3.1。`@floatwin` 分支地址在缓存过期后也会指向 3.3.1（最长滞后约 12 小时），但升级请直接用上面的标签地址。
+> raw 备用（直连仓库文件、不走 jsDelivr 缓存，网络能访问 GitHub raw 时可用）：`https://raw.githubusercontent.com/yifan147/ZZ/floatwin/jinsb/floatwin.json`
+> 更早的 `@floatwin-*` 带 tag 地址（2.0.0 ~ 3.0.9b）、`/ZZ/jinsb/repo.json` 与 `@floatwin/jinsb/repo.json` 都是旧内容，统一删掉换成上面这一个。
 
 ## 升级步骤（3.3.0 → 3.3.1，或旧版直接升级）
 
 1. 先备份（至少 iCloud / 电脑备份一次；本插件不写系统分区，但旧小窗可能还在屏幕上）。
-2. 在 jinsb 里删掉所有旧源（带 `@floatwin-2.0.0` ~ `@floatwin-3.0.9b` 的地址，以及 3.1.0 的 `/ZZ/jinsb/repo.json` 和 3.2.0 的 `@floatwin/jinsb/repo.json`），`+` 添加固定源 `https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin/jinsb/floatwin.json` → 刷新，看到 **FloatWin 悬浮小窗 3.3.1**。这个地址以后一直不用换。
+2. 在 jinsb 里删掉所有旧源（`@floatwin-2.0.0` ~ `@floatwin-3.3.0` 的地址，以及 `/ZZ/jinsb/repo.json`、`@floatwin/jinsb/repo.json`、`@floatwin/jinsb/floatwin.json`），`+` 添加源 `https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin-3.3.1/jinsb/floatwin.json` → 刷新，看到 **FloatWin 悬浮小窗 3.3.1**。
 3. 安装 / 更新；确认设置里「启用 FloatWin 悬浮小窗」「横屏时跟随手机自动旋转」是开的。
 4. 回「日志」页点「注入」。如果旧版小窗/小白条还在屏幕上（旧脚本实例没退），先重启手机再注入一次最稳；旧版残留的 hook 只有重启/注销后才彻底清掉，建议这次直接重启一次再注入。
 5. 注入后日志应出现 `[FloatWin] 3.3.1 loaded on iPhone14,7 27.0`、`[FloatWin] stage ready`、`[FloatWin] host ready 390x844 (portrait 390x844)`、`[FloatWin] handle ready`、`[FloatWin] orientation sources: coord 390x844, ui 1, front 1`；打开小窗时应出现 `[FloatWin] native scene view attached for ... (SBAppSceneViewController)` 与 `[FloatWin] scene handle foreground registered for ...`（不出现 `no scene handle` / `presenter attached` 才是原生场景视图模式）。
