@@ -1,4 +1,4 @@
-// FloatWin 3.0.1 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
+// FloatWin 3.0.2 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
 //
 // 原理：在 SpringBoard 里建一个触控穿透的宿主窗口（SBFTouchPassThroughWindow，windowLevel 2001），
 // 窗口里放一个 stage（方向层）：竖屏时就是普通全屏视图；横屏时把 stage 旋转 ±90°，
@@ -6,15 +6,17 @@
 // 所以横竖屏切换时只要换一下逻辑尺寸并重排，整套界面就跟着手机方向走。
 // 触摸穿透：stage 是全屏普通视图，会吞掉落在空白处的触摸（屏幕就点不动了）；
 // 所以 hook 宿主窗口（SBFTouchPassThroughWindow）的 hitTest：命中的是 stage 自身时返回 nil，触摸穿透到下面。
+// 注意：jinsb 关闭开关时会让所有 hook 直接放行（hitTest 不再穿透），所以关闭 / 禁用时必须把宿主窗口隐藏。
 // 小窗内容：把另一个 App 的 FBScene 通过 uiPresentationManager 的 presenter 托管进来，
 // 再按小窗宽度等比缩放（不改 App 的场景尺寸，画面真实可点、会刷新）。
 //
 // 交互（vivo OriginOS 小窗）：
 //   启动
-//     · 屏幕侧边「小白条」：上下拖动移动位置（记住）；单击（vivo 侧边栏入口）或长按后往屏幕里滑 → 选 App 打开小窗
-//     · 选择面板：可滑动的应用图标网格（不用翻页）
+//     · 屏幕侧边「小白条」：上下拖动移动位置（记住）；直接往屏幕里侧滑 → 应用面板跟着手指出现，
+//       滑到某个图标上松手 → 直接打开该 App 的小窗（松在空白处 = 取消）
+//     · 单击小白条 → 打开应用面板（可滑动的图标网格，点图标打开，点空白/× 关闭）
 //   小窗
-//     · 内容铺满圆角白底窗口（无标题栏）
+//     · 内容铺满圆角白底窗口（无标题栏），窗口四周有一圈白色细边；顶部正中白色小指示条 + 三个小点
 //     · 顶部正中三个小点（指示条）：按住拖动移动窗口；点按展开「关闭 / 放大 / 缩小」
 //     · 拖到屏幕左/右边缘松手 → 侧边挂起成迷你小窗
 //     · 拖到屏幕底部删除区（出现红色「松手关闭小窗」）松手 → 关闭
@@ -30,7 +32,7 @@
 //
 // 脚本运行在 SpringBoard，重启 / respring 后失效，需要重新打开 jinsb 注入。
 
-var FW_VERSION = "3.0.1";
+var FW_VERSION = "3.0.2";
 var FW_ID = "com.jinsb.floatwin";
 var FW_PREFIX = "fw.";
 var GT_CLASS = "SBCaptureHardwareButton";
@@ -41,7 +43,7 @@ var MIN_W_RATIO = 0.34, MAX_W_RATIO = 0.93; // 拖边沿缩放上下限（按逻
 var OVER_PULL = 16;                         // 越过最小/最大极限多少 pt 生效
 var HOLD_PULL = 6, HOLD_FULL_MS = 600;      // 超过最大极限再拉多少 pt 并停顿多久 → 全屏
 var EDGE = 14;                              // 左/右/下边沿缩放热区厚度
-var HANDLE_W = 8, HANDLE_ACTIVE_W = 12, HANDLE_H = 54, HANDLE_PULL = 28; // 侧边小白条
+var HANDLE_W = 8, HANDLE_H = 54, HANDLE_PULL = 24; // 侧边小白条；HANDLE_PULL = 往屏幕里滑多少 pt 出现应用面板
 var NAV_W = 66, NAV_H = 30, NAV_TOP = 4;    // 顶部指示条热区
 var NAV_PILL_W = 40, NAV_PILL_H = 18, DOT = 4, DOT_GAP = 4; // 指示条 + 三个小点
 var NAV_BTN_W = 40, NAV_BTN_H = 28, NAV_BTN_GAP = 4, NAV_BTN_TOP = 5; // 关闭/放大/缩小
@@ -60,7 +62,6 @@ var orientationReady = false;
 var orientation = { iface: 1, land: false, w: 390, h: 844, rot: 0 };
 var lastPhys = null;
 var handleView = null;
-var handleArmed = false;
 var handleDrag = null;
 var handleYRatio = -1;
 var picker = null;
@@ -277,9 +278,13 @@ function isLockScreen() {
     return false;
   }, false);
 }
+function setHostVisible(vis) {
+  if (!host) return;
+  safe("hostVisible", function () { host.setHidden_(!vis); });
+}
 function ensureHost() {
   if (!active || !switchOn || hostFailed) return false;
-  if (holder) return true;
+  if (holder) { setHostVisible(true); return true; }
   var scene = hostScene();
   if (!scene) return false;
   var TW = C("SBFTouchPassThroughWindow");
@@ -330,7 +335,6 @@ function checkOrientation() {
   if (toastView) { removeView(toastView); toastView = null; }
   if (delZone) { removeView(delZone); delZone = null; }
   delHot = false;
-  handleArmed = false;
   handleDrag = null;
   if (win) { win.drag = null; win.resize = null; win.resizeSeq = (win.resizeSeq || 0) + 1; }
   if (!stage) return false;
@@ -440,10 +444,9 @@ safe("stageHitHook", function () {
   });
 });
 function dispatchGesture(name, g) {
-  if (name === FW_PREFIX + "handle.pull") { handlePull(g); return; }
-  if (name === FW_PREFIX + "handle.move") { handleMove(g); return; }
+  if (name === FW_PREFIX + "handle.drag") { handleDragGesture(g); return; }
   if (name === FW_PREFIX + "handle.tap") {
-    if (gState(g) === 3 && !handleArmed) openPicker();
+    if (gState(g) === 3) openPicker();
     return;
   }
   if (name === FW_PREFIX + "win.edge") { edgeDrag(g); return; }
@@ -638,14 +641,10 @@ function ensureHandle() {
       v.layer().setCornerRadius_(HANDLE_W / 2);
       v.setClipsToBounds_(false);
       addShadow(v, 0.22, 4, 1);
-      // 按住 0.26s 后再滑动：往屏幕里滑 → 选 App；上下移动 → 移动小白条
-      addGesture("UILongPressGestureRecognizer", FW_PREFIX + "handle.pull", v, function (g) {
-        g.setMinimumPressDuration_(0.26);
-        g.setAllowableMovement_(14);
-      });
-      // 直接拖动：上下移动小白条（不用等长按）
-      addGesture("UIPanGestureRecognizer", FW_PREFIX + "handle.move", v);
-      // 单击：直接打开选择面板（vivo 侧边栏入口，比长按滑出省事）
+      // 按住小白条直接拖：往屏幕里侧滑 → 应用面板跟着手指出现，滑到图标上松手即打开；
+      // 上下拖 → 移动小白条位置
+      addGesture("UIPanGestureRecognizer", FW_PREFIX + "handle.drag", v);
+      // 单击：打开选择面板（网格，可滚动）
       addGesture("UITapGestureRecognizer", FW_PREFIX + "handle.tap", v);
       stage.addSubview_(v);
     });
@@ -658,80 +657,72 @@ function layoutHandle() {
   if (!handleView) return;
   var b = handleBounds();
   var left = Pbool("handleLeft", false);
-  var w = handleArmed ? HANDLE_ACTIVE_W : HANDLE_W;
-  var x = left ? 0 : b.w - w;
-  setFrame(handleView, [x, handleTop(), w, HANDLE_H]);
-  safe("handleRadius", function () { handleView.layer().setCornerRadius_(w / 2); });
+  var x = left ? 0 : b.w - HANDLE_W;
+  setFrame(handleView, [x, handleTop(), HANDLE_W, HANDLE_H]);
+  safe("handleRadius", function () { handleView.layer().setCornerRadius_(HANDLE_W / 2); });
 }
 function saveHandlePos() {
   safe("saveHandleY", function () {
     if (handleYRatio >= 0) setPref("handleY", Math.round(clamp(handleYRatio, 0, 1) * 100));
   });
 }
-// 长按小白条 → 往屏幕里滑出去 → 打开选择面板
-function handlePull(g) {
+// 小白条拖动（不用长按）：
+//   · 往屏幕里侧滑 ≥ HANDLE_PULL → 应用面板跟着手指出现，滑到某个图标上松手 → 直接打开该 App 的小窗；
+//     松在空白处 → 取消并收起面板
+//   · 上下拖（水平位移不大）→ 移动小白条，松手记住位置
+function handleDragGesture(g) {
   if (!handleView || !active) return;
   var st = gState(g);
   if (st === 1) {
-    handleArmed = true;
-    handleDrag = { pt: gPoint(g), top: handleTop() };
-    layoutHandle();
-    showToast("滑动选择小窗应用 · 上下移动小白条");
+    handleDrag = { pt: gPoint(g), top: handleTop(), mode: "" };
     return;
   }
-  if (!handleArmed) return;
-  if (st === 2) {
-    var b = handleBounds();
-    var left = Pbool("handleLeft", false);
-    var p = gPoint(g);
-    if (handleDrag) setHandleTop(handleDrag.top + (p[1] - handleDrag.pt[1]));
-    var inward = left ? p[0] : (b.w - p[0]);
-    if (inward >= HANDLE_PULL) {
-      handleArmed = false;
-      handleDrag = null;
-      layoutHandle();
-      saveHandlePos(); // 先存位置再开面板（onPrefs 里会关掉已打开的面板）
-      openPicker();
-    }
-    return;
-  }
-  if (st === 3 || st === 4 || st === 5) {
-    handleArmed = false;
+  var d = handleDrag;
+  if (!d) return;
+  if (st === 4 || st === 5) {
+    if (d.mode === "pull") closePicker();
+    else if (d.mode === "move") saveHandlePos();
     handleDrag = null;
-    layoutHandle();
-    saveHandlePos();
-  }
-}
-// 直接拖动小白条：只跟随上下移动，贴边不变
-function handleMove(g) {
-  if (!handleView || !active) return;
-  var st = gState(g);
-  if (st === 1) {
-    if (handleArmed) return;
-    handleDrag = { pt: gPoint(g), top: handleTop() };
     return;
   }
-  if (!handleDrag) {
-    if (st === 3 || st === 4 || st === 5) saveHandlePos();
-    return;
+  if (st !== 2 && st !== 3) return;
+  var p = gPoint(g);
+  var left = Pbool("handleLeft", false);
+  var inward = left ? (p[0] - d.pt[0]) : (d.pt[0] - p[0]);
+  var dy = p[1] - d.pt[1];
+  if (!d.mode) {
+    if (inward >= HANDLE_PULL && inward >= Math.abs(dy) * 0.8) {
+      d.mode = "pull";
+      openPicker({ interactive: true });
+      if (picker) pickerDragMove(p);
+    } else if (Math.abs(dy) >= 8 && inward < HANDLE_PULL * 0.6) {
+      d.mode = "move";
+    }
   }
-  if (st === 2 || st === 3) {
-    var p = gPoint(g);
-    setHandleTop(handleDrag.top + (p[1] - handleDrag.pt[1]));
-    if (st === 3) {
-      handleDrag = null;
+  if (d.mode === "pull") {
+    if (picker) pickerDragMove(p);
+  } else if (d.mode === "move") {
+    setHandleTop(d.top + dy);
+  }
+  if (st === 3) {
+    handleDrag = null;
+    if (d.mode === "pull") {
+      var chosen = picker ? picker.hlApp : null;
+      closePicker();
+      if (chosen) openWindow(chosen.id);
+    } else if (d.mode === "move") {
       saveHandlePos();
       log("[FloatWin] handle moved to y=" + Math.round(handleTop()));
     }
-  } else if (st === 4 || st === 5) {
-    handleDrag = null;
   }
 }
 
 // ---------- 选择 App 面板 ----------
-function openPicker() {
+// opts.interactive = true：从侧边小白条直接滑出来的「拖到图标上松手即打开」模式（面板不滚动，由手指拖动定位）
+function openPicker(opts) {
   if (!active || !ensureHost() || !stage) return;
   if (picker) return;
+  var interactive = !!(opts && opts.interactive);
   var ls = logicalSize(), ins = insets();
   var overlay = C("UIView").alloc().initWithFrame_([0, 0, ls[0], ls[1]]);
   if (!overlay) return;
@@ -799,12 +790,67 @@ function openPicker() {
 
   picker = {
     overlay: overlay, card: card, scroll: scroll, list: allApps(),
-    cardW: cardW, cardH: cardH, gridH: gridH, cols: 4, cells: []
+    cardW: cardW, cardH: cardH, cardX: cardX, cardY: cardY,
+    gridTop: gridTop, gridH: gridH, cols: 4, cells: [], cellFrames: [],
+    interactive: interactive, contentH: 0, offY: 0,
+    hlIdx: -1, hlCell: null, hlApp: null
   };
   stage.addSubview_(overlay);
   safe("pickFront", function () { stage.bringSubviewToFront_(overlay); });
   fillPickerGrid();
-  log("[FloatWin] picker opened (" + picker.list.length + " apps)");
+  if (interactive) {
+    safe("pickNoScroll", function () {
+      if (scroll.respondsToSelector_("setScrollEnabled:")) scroll.setScrollEnabled_(false);
+    });
+  }
+  log("[FloatWin] picker opened (" + picker.list.length + " apps" + (interactive ? ", drag select" : "") + ")");
+}
+// 拖动选择模式：高亮手指所在的图标
+function setPickerHighlight(idx) {
+  var pk = picker;
+  if (!pk) return;
+  if (pk.hlIdx === idx) return;
+  if (pk.hlCell) {
+    safe("pickHlOff", function () {
+      pk.hlCell.setBackgroundColor_(clearColor());
+      pk.hlCell.layer().setCornerRadius_(0);
+    });
+  }
+  pk.hlIdx = idx;
+  pk.hlCell = (idx >= 0 && idx < pk.cells.length) ? pk.cells[idx] : null;
+  pk.hlApp = (idx >= 0 && idx < pk.list.length) ? pk.list[idx] : null;
+  if (pk.hlCell) {
+    safe("pickHlOn", function () {
+      pk.hlCell.setBackgroundColor_(rgba(1, 1, 1, 0.16));
+      pk.hlCell.layer().setCornerRadius_(16);
+    });
+  }
+}
+// 拖动选择模式：手指移动时更新高亮（靠近网格上下边缘自动滚动）
+function pickerDragMove(p) {
+  var pk = picker;
+  if (!pk || !pk.interactive || !p) return;
+  var top = pk.cardY + pk.gridTop, bottom = top + pk.gridH;
+  var maxOff = Math.max(0, pk.contentH - pk.gridH);
+  var off = pk.offY || 0, no = off;
+  if (p[1] < top + 34 && off > 0) no = Math.max(0, off - 16);
+  else if (p[1] > bottom - 34 && off < maxOff) no = Math.min(maxOff, off + 16);
+  if (no !== off) {
+    pk.offY = no;
+    safe("pickOff", function () {
+      if (pk.scroll.respondsToSelector_("setContentOffset:")) pk.scroll.setContentOffset_([0, no]);
+    });
+  }
+  var hit = -1;
+  if (p[1] >= top && p[1] <= bottom) {
+    for (var i = 0; i < pk.cells.length; i++) {
+      var f = pk.cellFrames[i];
+      if (!f) continue;
+      var cy = top + f[1] - pk.offY;
+      if (p[0] >= pk.cardX + f[0] && p[0] <= pk.cardX + f[0] + f[2] && p[1] >= cy && p[1] <= cy + f[3]) { hit = i; break; }
+    }
+  }
+  setPickerHighlight(hit);
 }
 function roundButton(x, y, size, text, fontSize) {
   var v = null;
@@ -829,6 +875,8 @@ function fillPickerGrid() {
   if (!pk) return;
   for (var i = 0; i < pk.cells.length; i++) removeView(pk.cells[i]);
   pk.cells = [];
+  pk.cellFrames = [];
+  pk.hlIdx = -1; pk.hlCell = null; pk.hlApp = null;
   var n = pk.list.length;
   var padX = 10;
   var cols = pk.cardW >= 480 ? 5 : 4;
@@ -837,13 +885,15 @@ function fillPickerGrid() {
   var rows = Math.max(1, Math.ceil(n / cols));
   var contentH = rows * cellH + 6;
   pk.cols = cols;
+  pk.contentH = Math.max(contentH, pk.gridH);
   safe("pickContent", function () {
-    if (pk.scroll.respondsToSelector_("setContentSize:")) pk.scroll.setContentSize_([pk.cardW, Math.max(contentH, pk.gridH)]);
+    if (pk.scroll.respondsToSelector_("setContentSize:")) pk.scroll.setContentSize_([pk.cardW, pk.contentH]);
   });
   var iconS = Math.max(42, Math.min(56, Math.round(cellW * 0.58)));
   for (var k = 0; k < n; k++) {
     (function (idx, appObj, c, r) {
       var cell = null;
+      pk.cellFrames[k] = [padX + c * cellW, r * cellH, cellW, cellH];
       safe("pickCell", function () {
         cell = C("UIView").alloc().initWithFrame_([padX + c * cellW, r * cellH, cellW, cellH]);
         cell.setBackgroundColor_(clearColor());
@@ -1115,6 +1165,7 @@ function layoutWindow(w, frame, quiet, free) {
 
   setFrame(w.group, w.frame);
   setFrame(w.clip, [0, 0, width, totalH]);
+  if (w.rim) setFrame(w.rim, [0, 0, width, totalH]);
   if (w.edgeL) setFrame(w.edgeL, [0, 8, EDGE, Math.max(10, totalH - 16)]);
   if (w.edgeR) setFrame(w.edgeR, [width - EDGE, 8, EDGE, Math.max(10, totalH - 16)]);
   if (w.edgeB) setFrame(w.edgeB, [0, totalH - EDGE, width, EDGE]);
@@ -1419,6 +1470,19 @@ function createWindow(bundle, scene) {
     if (typeof g.setCancelsTouchesInView_ === "function") g.setCancelsTouchesInView_(false);
   });
 
+  // 白色细边：沿窗口四周一圈白边（小窗放大 / 缩小都一直保留）
+  var rim = null;
+  safe("rimBuild", function () {
+    rim = C("UIView").alloc().initWithFrame_([0, 0, width, totalH]);
+    rim.setBackgroundColor_(clearColor());
+    rim.setUserInteractionEnabled_(false);
+    var rl = rim.layer();
+    rl.setCornerRadius_(WIN_RADIUS);
+    rl.setBorderWidth_(2.5);
+    rl.setBorderColor_(white(0.96).CGColor());
+    rim.setClipsToBounds_(true);
+  });
+
   // 左 / 右 / 下边沿热区：按住拖动等比缩放（tag 1 左 / 2 右 / 3 下）
   var edgeL = plainView([0, 8, EDGE, Math.max(10, totalH - 16)], clearColor(), 0);
   if (edgeL) { edgeL.setUserInteractionEnabled_(true); edgeL.setTag_(1); addGesture("UIPanGestureRecognizer", FW_PREFIX + "win.edge", edgeL); }
@@ -1434,14 +1498,15 @@ function createWindow(bundle, scene) {
     nav.setBackgroundColor_(clearColor());
     nav.setUserInteractionEnabled_(true);
     navPill = C("UIView").alloc().initWithFrame_([(NAV_W - NAV_PILL_W) / 2, (NAV_H - NAV_PILL_H) / 2, NAV_PILL_W, NAV_PILL_H]);
-    navPill.setBackgroundColor_(rgba(0, 0, 0, 0.42));
+    navPill.setBackgroundColor_(white(0.94));
     navPill.setUserInteractionEnabled_(false);
     navPill.layer().setCornerRadius_(NAV_PILL_H / 2);
+    addShadow(navPill, 0.30, 2.5, 0.5);
     nav.addSubview_(navPill);
     var totalW = DOT * 3 + DOT_GAP * 2;
     for (var i = 0; i < 3; i++) {
       var dot = C("UIView").alloc().initWithFrame_([(NAV_PILL_W - totalW) / 2 + i * (DOT + DOT_GAP), (NAV_PILL_H - DOT) / 2, DOT, DOT]);
-      dot.setBackgroundColor_(white(0.96));
+      dot.setBackgroundColor_(rgba(0.10, 0.11, 0.14, 0.92));
       dot.setUserInteractionEnabled_(false);
       dot.layer().setCornerRadius_(DOT / 2);
       navPill.addSubview_(dot);
@@ -1463,6 +1528,7 @@ function createWindow(bundle, scene) {
   setHidden(btnMin, true);
 
   group.addSubview_(clip);
+  if (rim) group.addSubview_(rim);
   if (edgeL) group.addSubview_(edgeL);
   if (edgeR) group.addSubview_(edgeR);
   if (edgeB) group.addSubview_(edgeB);
@@ -1473,7 +1539,7 @@ function createWindow(bundle, scene) {
 
   win = {
     bundle: bundle, scene: null, presenter: null, pview: null,
-    group: group, clip: clip, box: box,
+    group: group, clip: clip, rim: rim, box: box,
     edgeL: edgeL, edgeR: edgeR, edgeB: edgeB,
     nav: nav, navPill: navPill, dots: dots,
     btnClose: btnClose, btnFull: btnFull, btnMin: btnMin,
@@ -1561,14 +1627,7 @@ function teardownWindow(w, keepForeground) {
 function closeWindow(w, keepForeground) {
   if (!w) return;
   teardownWindow(w, keepForeground);
-  log("[FloatWin] closed " + w.bundle + (keepForeground ? " (takeover)" : ""));
-}
-function releaseWindowToFullscreen(w, why) {
-  teardownWindow(w, true);
-  log("[FloatWin] released " + w.bundle + " to fullscreen (" + why + ")");
-}
-function releaseHostedForFullscreen(bundle, why) {
-  if (win && !win.releasing && win.bundle === bundle) releaseWindowToFullscreen(win, why);
+  log("[FloatWin] closed " + w.bundle + (keepForeground ? " (to fullscreen)" : ""));
 }
 
 // ---------- 拖动小窗：移动 / 底部删除区关闭 / 拖到左右边缘挂起 ----------
@@ -1750,7 +1809,9 @@ function unlockKeyboard(w) {
   if (w) { w.keyboardLock = null; w.lockTries = 0; }
 }
 
-// ---------- 系统 hook：防止系统把托管场景切后台 / 被全屏打开时先释放 ----------
+// ---------- 系统 hook：防止系统把托管场景切后台（打开别的 App 时小窗保持不动） ----------
+// 注意：这里不再「系统把托管 App 拉到前台就自动关闭小窗」——之前那样做会导致打开别的 App 时小窗被误关。
+// 只有用户主动点「放大 / 缩小 / 关闭 / 拖边缘」才会关小窗或进入全屏。
 safe("sceneHook", function () {
   hook("FBScene", "updateSettings:withTransitionContext:completion:", function (scene, orig, settings) {
     if (ownSceneUpdate > 0) return orig();
@@ -1758,19 +1819,6 @@ safe("sceneHook", function () {
     if (!active || !w || w.releasing || !w.scene || !settings || isLockScreen()) return orig();
     var same = safe("sceneSame", function () { return !!scene.isEqual_(w.scene); }, false);
     if (!same) return orig();
-    var takeover = safe("takeoverCheck", function () {
-      if (!w.forward) return false;
-      if (!settings.respondsToSelector_("isForeground") || !settings.isForeground()) return false;
-      if (settings.respondsToSelector_("isOccluded") && settings.isOccluded()) return false;
-      var f = settings.frame(), ps = physScreen();
-      if (!f) return false;
-      var fw = Number(f[2]), fh = Number(f[3]);
-      return (fw >= ps[2] - 1 && fh >= ps[3] - 1) || (fw >= ps[3] - 1 && fh >= ps[2] - 1);
-    }, false);
-    if (takeover) {
-      releaseWindowToFullscreen(w, "sceneSettings");
-      return orig();
-    }
     var patch = safe("hostedPatch", function () {
       var bg = settings.respondsToSelector_("isForeground") && !settings.isForeground();
       var occ = settings.respondsToSelector_("isOccluded") && settings.isOccluded();
@@ -1783,24 +1831,6 @@ safe("sceneHook", function () {
       return copy;
     }, null);
     return patch ? orig(patch) : orig();
-  });
-});
-var lastFrontBundle = null;
-function checkFrontApp() {
-  if (!active) { lastFrontBundle = frontAppBundle(); return; }
-  var now = frontAppBundle();
-  if (win && now && now !== lastFrontBundle && now === win.bundle) releaseHostedForFullscreen(now, "frontPoll");
-  lastFrontBundle = now;
-}
-safe("frontHook", function () {
-  hook("SpringBoard", "frontDisplayDidChange:", function (self, orig, display) {
-    if (active && win && display) {
-      var b = bundleOfDisplay(display);
-      if (b) releaseHostedForFullscreen(b, "frontDisplay");
-    }
-    var result = orig(display);
-    if (active) after(0.02, function () { if (active) checkFrontApp(); });
-    return result;
   });
 });
 
@@ -1851,6 +1881,9 @@ function disableAll() {
   delHot = false;
   if (toastView) { removeView(toastView); toastView = null; }
   if (handleView) { removeView(handleView); handleView = null; }
+  // 关键：jinsb 关闭开关时不会再执行脚本里的 hook（hitTest 不再穿透），宿主窗口若还留着就会吞掉
+  // 全屏的触摸，桌面/App 都滑不动。所以关掉插件时把宿主窗口一起隐藏，重新开启时再显示。
+  setHostVisible(false);
   log("[FloatWin] disabled");
 }
 onSwitch(function (on) {
@@ -1906,7 +1939,6 @@ every(0.5, function () {
     return;
   }
   maintainWindow();
-  checkFrontApp();
 });
 safe("genOrient", function () {
   var d = C("UIDevice").currentDevice();

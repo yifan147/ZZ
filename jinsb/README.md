@@ -1,21 +1,22 @@
-# jinsb 插件源（FloatWin 悬浮小窗 3.0.1 · 完全按 vivo OriginOS 小窗机制 · 支持横屏）
+# jinsb 插件源（FloatWin 悬浮小窗 3.0.2 · 完全按 vivo OriginOS 小窗机制 · 支持横屏）
 
-- **jinsb 源地址（带版本，推荐）**：`https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin-3.0.1/jinsb/repo.json`
+- **jinsb 源地址（带版本，推荐）**：`https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin-3.0.2/jinsb/repo.json`
 - 跟随 main：`https://cdn.jsdelivr.net/gh/yifan147/ZZ@main/jinsb/repo.json`
 - 备用地址：`https://raw.githubusercontent.com/yifan147/ZZ/main/jinsb/repo.json`
-- 插件：**FloatWin 悬浮小窗**（`com.jinsb.floatwin` 3.0.1，`only: bar`，即非 Duo 设备）
+- 插件：**FloatWin 悬浮小窗**（`com.jinsb.floatwin` 3.0.2，`only: bar`，即非 Duo 设备）
 
-> jsDelivr 对 `@main` 与被抓取过的旧标签有很长缓存且清不掉，所以每个版本用**全新标签名**。请用 `@floatwin-3.0.1`；`@floatwin-2.0.0`、`@floatwin-3.0.0` 是旧版内容，别再添加。
-> **3.0.1 修复**：悬浮层空白处触摸穿透（3.0.0 装完屏幕点不动的问题）；选择应用面板换成可滑动图标网格（不用翻页）；单击小白条直接打开面板。
+> jsDelivr 对 `@main` 与被抓取过的旧标签有很长缓存且清不掉，所以每个版本用**全新标签名**。请用 `@floatwin-3.0.2`；`@floatwin-2.0.0`、`@floatwin-3.0.0`、`@floatwin-3.0.1` 是旧版内容，别再添加。
+> **3.0.2 修复**：关掉插件后屏幕又能滑了（关闭时隐藏宿主窗口，不再吞触摸）；小白条不用长按——直接往屏幕里侧滑拉出应用面板、滑到图标上松手即打开；打开别的 App 时小窗不再自动关闭；小窗四周加白色细边、顶部指示条恢复白底三点。
 
 在 jinsb 底部「源」→ 右上角 `+` → 粘贴上面地址 → 刷新 → 安装或更新 → 回日志页点「注入」。
 
-## 用法（3.0.1 · vivo OriginOS 小窗机制）
+## 用法（3.0.2 · vivo OriginOS 小窗机制）
 
 - 屏幕侧边白色**小白条**（默认贴右）：上下拖动可移动它（位置会记住）；设置里可换到左边。
-- **单击小白条**（或长按后往屏幕里滑）：弹出可滑动的应用图标网格，选一个 App（不能选当前前台 App），它就以实时画面浮在屏幕上。点面板外空白或 × 关闭。
+- **按住小白条直接往屏幕里侧滑**（不用长按）：应用面板跟着手指出现，滑到某个图标上会高亮，**松手即打开该 App 的小窗**；松在空白处取消。
+- **单击小白条**：弹出可滑动的应用图标网格，点一个 App（不能选当前前台 App）打开小窗；点面板外空白或 × 关闭。
 - 屏幕空白处（没有小白条/小窗/面板的地方）触摸穿透，照常操作桌面和下面的 App。
-- 小窗内容铺满圆角窗口（无标题栏）；顶部正中**三个小点**：
+- 小窗内容铺满圆角窗口（无标题栏），四周一圈白色细边；顶部正中**白底三个小点**：
   - **点一下** → 展开三个白底胶囊按钮：**关闭**（红字）/ **放大**（全屏）/ **缩小**（迷你小窗）；再点小点或点窗口内容收起；
   - **按住它拖动** → 自由移动小窗；
   - 拖到**屏幕底部**（靠近出现红色「松手关闭小窗」条并变亮）松手 → 关闭，App 回后台；
@@ -25,6 +26,8 @@
   - 缩到**最小极限**再往里拉 16pt 松手 → 迷你小窗（恢复时回到缩放前的位置与大小）；
   - 放到**最大极限**再往外拉 16pt 松手 → 全屏；
   - 放到最大极限后**继续外拉并停顿约 0.6s** → 直接全屏。
+- **打开别的 App 时小窗保持不动**，不会自动关闭（3.0.2）；要全屏请点「放大」或拉到最大极限。
+- **关掉 jinsb 里的插件开关**：清掉全部悬浮 UI 并隐藏宿主窗口，桌面和 App 照常可滑（3.0.2 修复）。
 - 2.0.0 里自创的左下角「↙」圆钮、四档尺寸吸附、`edgeHang` 开关、图标按钮全部删除，只保留 vivo 机制。
 - **横屏**：手机横过来时整套界面（小白条、小窗、迷你小窗、面板、删除区、提示）自动转成 844×390 逻辑屏并重排；小窗里支持横屏的 App 会跟着横屏（`scene orientation 3 frame 844x390`），只支持竖屏的 App（微信等）保持竖屏画面缩进横屏屏幕里（`scene refused orientation 3`）；转回竖屏自动恢复。设置项 `rotate` 可关掉横屏自动旋转。
 - 设置项：启用、显示侧边小白条、小白条贴左、小白条位置、横屏时跟随手机自动旋转、键盘焦点锁定给小窗 App。
@@ -34,7 +37,7 @@
 - 适配 iPhone 14（iPhone14,7）/ iOS 27.0（24A437），390×844pt 刘海屏，`only: "bar"`。
 - 尚未真机验证（特别是「让托管场景横屏」这一步）；第一次装请先备份手机，横屏异常时先关闭设置里的 `rotate`，把 `[FloatWin]` 开头的日志发出来。
 - 重启 / 注销桌面后需要重新打开 jinsb 注入；请留在 iOS 27.0，不要升级。
-- 预期日志：`[FloatWin] 3.0.1 loaded on iPhone14,7 27.0`、`[FloatWin] stage ready`、`[FloatWin] host ready 390x844 (portrait 390x844)`、`[FloatWin] handle ready`；横屏时 `[FloatWin] orientation 3 landscape 844x390`。
+- 预期日志：`[FloatWin] 3.0.2 loaded on iPhone14,7 27.0`、`[FloatWin] stage ready`、`[FloatWin] host ready 390x844 (portrait 390x844)`、`[FloatWin] handle ready`；横屏时 `[FloatWin] orientation 3 landscape 844x390`。
 
 ## 文件说明
 
