@@ -36,7 +36,6 @@ var NAV_HIT_W = 56, NAV_HIT_H = 26, NAV_TOP = 4; // 顶部指示条热区
 var NAV_PILL_W = 38, NAV_PILL_H = 5;         // 顶部指示条白色短横
 var NAV_BTN = 30, NAV_GAP = 8, NAV_BTN_TOP = 5;  // 三个按钮
 var MINI = 54, MINI_ICON = 42, MINI_MARGIN = 4;  // 迷你小窗
-var BOTTOM_ZONE = 92;                        // 拖到底部多少范围内算「删除区」的参考值
 
 var active = false;
 var switchOn = true;
@@ -1357,7 +1356,8 @@ function navDrag(g) {
     var rawX = w.drag.frame[0] + (p[0] - w.drag.loc[0]);
     var rawY = w.drag.frame[1] + (p[1] - w.drag.loc[1]);
     var fw = w.drag.frame[2], fh = w.drag.frame[3];
-    var inDelete = (rawY + fh >= sc[3] - 10) && (rawY + fh / 2 > sc[3] - BOTTOM_ZONE);
+    // 窗口被拖出屏幕底部约 30pt 以上才算进「删除区」：贴底横移不会误关
+    var inDelete = (rawY + fh >= sc[3] - 6);
     showDelZone(inDelete);
     if (st === 3) {
       var side = -1;
