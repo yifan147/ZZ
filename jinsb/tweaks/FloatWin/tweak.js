@@ -1,4 +1,18 @@
-// FloatWin 3.2.0 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
+// FloatWin 3.3.0 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
+//
+// 3.3.0（低占用 / 高流畅 / 高稳定 / 省电）：
+//   · 跨桥调用大幅减少：ObjC 类对象、系统单例（UIApplication / SBApplicationController / FBSceneManager /
+//     SBLockScreenManager / LSApplicationWorkspace / NSProcessInfo）全部缓存，不再每 0.25s 重复查找；
+//     同一个巡检周期内的屏幕尺寸 / 界面方向 / 前台 App / 锁屏状态 / 安全区只读一次（tickCache，周期外不缓存）；
+//   · 前台 App 场景方向 450ms 节流（原来每 0.25s 查一次场景树）；系统界面方向已横屏时不再多查前台场景；
+//   · 正常画面快照（防黑屏用）间隔 0.8s → 3.5s；低电量模式 / 机身过热（thermalState ≥ 2）时自动放宽到 9s；
+//   · 小窗拖动 / 缩放：尺寸没变时只移动 group，不再每次触摸都重设 16 个子视图 frame 和场景视图 frame；
+//   · setHidden 去重、宿主窗口显示状态去重、删除区置顶只在第一次显示时调用；
+//   · 空闲（没开小窗 / 没拖拽）时方向巡检约 0.5s 一次，有窗口 / 交互时保持 0.25s；锁屏时 0.5s 维护循环
+//     直接跳过宿主 / 场景维护，只做隐藏与收起，解锁后一次性恢复；
+//   · 稳定：维护循环防重入、系统 hook 先做对象比较再查标识并减少锁屏查询、settingsIdentifier 单次 try、
+//     关窗 / 停用时清理隐藏状态表与快照，避免长时间运行累积引用；
+//   · 行为与 3.2.0 完全一致，不改变任何交互。
 //
 // 原理：在 SpringBoard 里建一个触控穿透的宿主窗口（SBFTouchPassThroughWindow，windowLevel 2001），
 // 窗口里放一个 stage（方向层），所有悬浮界面（小白条、小窗、迷你小窗、选择面板、删除区、提示）都在 stage 的
@@ -66,7 +80,7 @@
 //
 // 脚本运行在 SpringBoard，重启 / respring 后失效，需要重新打开 jinsb 注入。
 
-var FW_VERSION = "3.2.0";
+var FW_VERSION = "3.3.0";
 var FW_ID = "com.jinsb.floatwin";
 var FW_PREFIX = "fw.";
 var GT_CLASS = "SBCaptureHardwareButton";
@@ -125,8 +139,54 @@ var uiSeen = 0;           // 最近一次系统界面方向读数（用于提前
 var shieldFrontSeen = ""; // 0.25s 巡检用：最近一次前台 App（变化时尽快盖防黑屏快照）
 var handlePill = null;    // 小白条可见的白色胶囊（外层 handleView 是 26×86 透明触摸区）
 
+// ---------- 3.3.0：低占用缓存（类 / 单例 / 同一巡检周期内的读数 / 显示状态） ----------
+var clsCache = {};            // cls(name) 结果缓存，避免每次跨桥查找类
+var sharedCache = {};         // 系统单例缓存（sharedApplication 等）
+var hostSceneRef = null;      // 宿主窗口场景（稳定对象）
+var hostScreenRef = null;     // 宿主场景的屏幕对象（bounds 随方向变化，每次仍会重新读）
+var tickCache = null;         // 仅在一次巡检回调内存在：同一周期内重复读数只跨桥一次
+var lastHostCheckAt = -1e9;   // normalizeHost / ensureStageAttached 节流（约 2Hz）
+var hostShown = false;        // 宿主窗口当前是否已显示（避免每 0.5s 重复 setHidden:NO）
+var hiddenSeen = (typeof Map === "function") ? new Map() : null; // setHidden 去重表（停用 / 关窗时清空）
+var frOrientAt = -1e9, frOrientVal = 0; // 前台 App 场景方向缓存（450ms）
+var lowPowerAt = -1e9, lowPowerVal = false; // 低电量 / 过热状态缓存（5s）
+var lockSel = "";             // 锁屏管理器实际可用的选择器
+var lastOrientTickAt = -1e9;  // 空闲方向巡检节流
+var inMaintain = false;       // 维护循环防重入
+var delShown = false;         // 删除区当前是否显示（置顶只做一次）
+var baseInsCacheKey = "", baseInsCacheVal = null; // 安全区缓存（随方向变化失效）
+var SNAP_GAP_MS = 3500;       // 正常画面快照间隔（3.2.0 是 800ms，太费 GPU）
+var SNAP_GAP_LOWPOWER_MS = 9000; // 低电量 / 过热时进一步放宽
+
 // ---------- 基础工具 ----------
-function C(name) { try { return cls(name); } catch (e) { return null; } }
+function C(name) {
+  var k = String(name);
+  if (Object.prototype.hasOwnProperty.call(clsCache, k)) return clsCache[k];
+  var v = null;
+  try { v = cls(name); } catch (e) { v = null; }
+  if (v) clsCache[k] = v;
+  return v;
+}
+// 3.3.0：系统单例缓存（类对象本身也缓存），没拿到就下次再试
+function shared(clsName, sel) {
+  var k = clsName + "." + sel;
+  if (Object.prototype.hasOwnProperty.call(sharedCache, k)) return sharedCache[k];
+  var c = C(clsName), r = null;
+  if (c) r = safe("shared:" + k, function () {
+    return (typeof c[sel] === "function") ? c[sel]() : c.call(sel);
+  }, null);
+  if (r) sharedCache[k] = r;
+  return r;
+}
+function tickCached(key, fn) {
+  if (!tickCache) return fn();
+  if (Object.prototype.hasOwnProperty.call(tickCache, key)) return tickCache[key];
+  var v = fn();
+  tickCache[key] = v;
+  return v;
+}
+function beginTick() { tickCache = {}; }
+function endTick() { tickCache = null; }
 var errSeen = {};
 function noteErr(label, e) {
   if (errSeen[label]) return;
@@ -165,7 +225,13 @@ function setFrame(v, f) {
   if (v) safe("setFrame", function () { v.setFrame_(f); });
 }
 function setHidden(v, h) {
-  if (v) safe("setHidden", function () { v.setHidden_(!!h); });
+  if (!v) return;
+  h = !!h;
+  if (hiddenSeen) {
+    if (hiddenSeen.has(v) && hiddenSeen.get(v) === h) return; // 3.3.0：同样的显示状态不重复跨桥
+    hiddenSeen.set(v, h);
+  }
+  safe("setHidden", function () { v.setHidden_(h); });
 }
 function setBg(v, c) {
   if (v) safe("setBg", function () { v.setBackgroundColor_(c); });
@@ -224,11 +290,15 @@ function addShadow(v, opacity, radius, oy) {
 // 3.0.4 之前把它当成物理竖屏尺寸再交换宽高，遇到 iOS 26/27 已经横过来的窗口坐标系就换成了 390×844，
 // 逻辑尺寸变回竖屏、stage 还被旋转 90° → 横屏后整套界面侧躺 90°。
 function physScreen() {
+  return tickCached("phys", physScreenNow);
+}
+function physScreenNow() {
   var b = safe("screenScene", function () {
     var sc = hostScene();
     if (!sc || !sc.respondsToSelector_("screen")) return null;
-    var sn = sc.screen();
+    var sn = hostScreenRef || sc.screen();
     if (!sn) return null;
+    hostScreenRef = sn;
     var bb = sn.bounds();
     if (bb && Number(bb[2]) > 0 && Number(bb[3]) > 0) return [0, 0, Number(bb[2]), Number(bb[3])];
     return null;
@@ -248,6 +318,9 @@ function physScreen() {
   return b || [0, 0, 390, 844];
 }
 function baseInsets() {
+  // 3.3.0：安全区只跟当前方向有关，按方向缓存（拖动 / 缩放每帧都会用到，不再每帧跨桥 safeAreaInsets）
+  var k = orientation.iface + "|" + orientation.rot + "|" + orientation.w + "x" + orientation.h;
+  if (baseInsCacheVal && baseInsCacheKey === k) return baseInsCacheVal;
   var t = 47, l = 0, b = 34, r = 0;
   if (host) safe("insets", function () {
     var v = host.safeAreaInsets();
@@ -258,7 +331,9 @@ function baseInsets() {
   });
   if (!(t > 0)) t = 47;
   if (!(b > 0)) b = 34;
-  return { top: t, left: l, bottom: b, right: r };
+  baseInsCacheKey = k;
+  baseInsCacheVal = { top: t, left: l, bottom: b, right: r };
+  return baseInsCacheVal;
 }
 // 逻辑安全区：竖屏同真实安全区；横屏刘海在左右两侧，底部留 Home 条
 function insets() {
@@ -303,17 +378,23 @@ function rotationTransform(deg) {
   return [1, 0, 0, 1, 0, 0];
 }
 function uiInterfaceOrientation() {
-  var o = 0;
-  safe("readAppOrient", function () {
-    var app = C("UIApplication").sharedApplication();
-    if (app && app.respondsToSelector_("activeInterfaceOrientation")) o = Number(app.activeInterfaceOrientation());
+  return tickCached("uiO", function () {
+    var o = 0;
+    safe("readAppOrient", function () {
+      var app = shared("UIApplication", "sharedApplication");
+      if (app && app.respondsToSelector_("activeInterfaceOrientation")) o = Number(app.activeInterfaceOrientation());
+    });
+    if (o === 2) o = 1;
+    return (o >= 1 && o <= 4) ? o : 0;
   });
-  if (o === 2) o = 1;
-  return (o >= 1 && o <= 4) ? o : 0;
 }
 // 前台 App 自己的场景方向：某些横屏游戏 / 强制横屏的 App 在系统界面方向读数仍是竖屏时，
 // 它的场景已经是 3/4 —— 这时悬浮层要跟着屏幕里的横屏画面转，不能停在竖屏（3.0.3 横屏整层侧着就是这个原因）。
+var FR_ORIENT_TTL = 450; // 3.3.0：前台 App 场景方向 450ms 查一次就够（原来每 0.25s 查一次整个场景树）
 function frontSceneOrientation() {
+  var now = Date.now();
+  var frDt = now - frOrientAt;
+  if (frDt >= 0 && frDt < FR_ORIENT_TTL) return frOrientVal;
   var o = 0;
   safe("readFrontSceneOrient", function () {
     var fb = frontAppBundle();
@@ -325,6 +406,8 @@ function frontSceneOrientation() {
     if (v >= 1 && v <= 4) o = v;
   });
   if (o === 2) o = 1;
+  frOrientVal = o;
+  frOrientAt = now;
   return o;
 }
 // 方向判定（3.2.0 重写）：
@@ -339,7 +422,10 @@ function readOrientation() {
   var ps = physScreen();
   var coordLand = ps[2] > ps[3];
   var ui = uiInterfaceOrientation();
-  var fr = frontSceneOrientation();
+  // 3.3.0：系统界面方向已经是横屏（3/4）时结果只取决于 ui，不用再去查前台 App 场景树；其它情况照旧读
+  var fr = 0, frKnown = true;
+  if (ui === 3 || ui === 4) frKnown = false;
+  else fr = frontSceneOrientation();
   var pick = 1;
   if (coordLand) {
     if (ui === 3 || ui === 4) pick = ui;
@@ -352,7 +438,7 @@ function readOrientation() {
     else if (fr === 3 || fr === 4) pick = fr;
     else pick = 1;
   }
-  var src = "coord " + Math.round(ps[2]) + "x" + Math.round(ps[3]) + ", ui " + ui + ", front " + fr;
+  var src = "coord " + Math.round(ps[2]) + "x" + Math.round(ps[3]) + ", ui " + ui + ", front " + (frKnown ? fr : "-");
   if (src !== lastOrientSrc) {
     lastOrientSrc = src;
     log("[FloatWin] orientation sources: " + src);
@@ -389,7 +475,7 @@ function normalizeHost() {
     var fok = f && Math.abs(Number(f[0])) < 0.5 && Math.abs(Number(f[1])) < 0.5 &&
               Math.abs(Number(f[2]) - ps[2]) < 0.5 && Math.abs(Number(f[3]) - ps[3]) < 0.5;
     if (!fok) { host.setFrame_([0, 0, ps[2], ps[3]]); fixed = true; }
-    if (host.isHidden()) { host.setHidden_(false); fixed = true; }
+    if (host.isHidden()) { host.setHidden_(false); hostShown = true; fixed = true; }
   });
   if (fixed) log("[FloatWin] host geometry repaired");
   return fixed;
@@ -429,23 +515,33 @@ function ensureStage() {
 
 // ---------- 宿主窗口 ----------
 function hostScene() {
-  return safe("hostScene", function () {
-    var app = C("UIApplication").sharedApplication();
-    return app.windowSceneManager().embeddedDisplayWindowScene();
+  if (hostSceneRef) return hostSceneRef;
+  var sc = safe("hostScene", function () {
+    var app = shared("UIApplication", "sharedApplication");
+    return app ? app.windowSceneManager().embeddedDisplayWindowScene() : null;
   }, null);
+  if (sc) hostSceneRef = sc;
+  return sc;
 }
 function isLockScreen() {
-  return safe("isLock", function () {
-    var L = C("SBLockScreenManager");
-    var m = L && L.sharedInstance();
-    if (!m) return false;
-    if (m.respondsToSelector_("isUILocked")) return !!m.isUILocked();
-    if (m.respondsToSelector_("isLockScreenActive")) return !!m.isLockScreenActive();
-    return false;
-  }, false);
+  return tickCached("locked", function () {
+    return safe("isLock", function () {
+      var m = shared("SBLockScreenManager", "sharedInstance");
+      if (!m) return false;
+      if (!lockSel) {
+        if (m.respondsToSelector_("isUILocked")) lockSel = "isUILocked";
+        else if (m.respondsToSelector_("isLockScreenActive")) lockSel = "isLockScreenActive";
+      }
+      if (!lockSel) return false;
+      return !!m[lockSel]();
+    }, false);
+  });
 }
 function setHostVisible(vis) {
   if (!host) return;
+  vis = !!vis;
+  if (hostShown === vis) return; // 3.3.0：状态没变就不跨桥重复 setHidden:
+  hostShown = vis;
   safe("hostVisible", function () { host.setHidden_(!vis); });
 }
 function ensureHost() {
@@ -492,6 +588,8 @@ function ensureHost() {
   }
   host = h;
   holder = h;
+  hostShown = true;
+  baseInsCacheVal = null;
   lastPhys = ps;
   if (!orientationReady) {
     orientation = infoFor(targetIface());
@@ -532,8 +630,14 @@ function checkOrientation(force) {
     if (active && switchOn) setHostVisible(true);
     log("[FloatWin] system rotation settled");
   }
-  normalizeHost();
-  ensureStageAttached();
+  // 3.3.0：宿主 / stage 巡检节流到约 2Hz（原来 0.25s 一次 + 0.5s 再重复一次），force 时立即执行
+  var nowH = Date.now();
+  var hostDt = nowH - lastHostCheckAt;
+  if (force || hostDt < 0 || hostDt >= 300) {
+    lastHostCheckAt = nowH;
+    normalizeHost();
+    ensureStageAttached();
+  }
   var iface = targetIface();
   if (!orientationReady) {
     orientation = infoFor(iface);
@@ -676,7 +780,7 @@ safe("stageHitHook", function () {
     var hit = orig(point, event);
     if (!hit) return hit;
     try {
-      if (Number(self.tag()) === HOST_TAG) {
+      if (self === host || Number(self.tag()) === HOST_TAG) {
         var ht = Number(hit.tag());
         if (ht === STAGE_TAG || ht === HOST_TAG) {
           // 菜单展开时：空白处也要拦住（让点击落到 stage 的方向层点击手势上，可靠收起菜单），不能穿透给下面的 App
@@ -712,8 +816,8 @@ function dispatchGesture(name, g) {
 // ---------- 应用列表与图标 ----------
 function appObject(bundle) {
   return safe("appObject", function () {
-    var ctrl = C("SBApplicationController");
-    return ctrl ? ctrl.sharedInstance().applicationWithBundleIdentifier_(bundle) : null;
+    var ctrl = shared("SBApplicationController", "sharedInstance");
+    return ctrl ? ctrl.applicationWithBundleIdentifier_(bundle) : null;
   }, null);
 }
 function appName(bundle) {
@@ -767,9 +871,9 @@ function allApps() {
   if (appsCache) return appsCache;
   var res = [], seen = {};
   safe("listWS", function () {
-    var WS = C("LSApplicationWorkspace");
-    if (!WS) return;
-    var list = toArray(WS.defaultWorkspace().allInstalledApplications());
+    var ws = shared("LSApplicationWorkspace", "defaultWorkspace");
+    if (!ws) return;
+    var list = toArray(ws.allInstalledApplications());
     for (var i = 0; i < list.length; i++) {
       var p = list[i];
       var type = safe("type", function () { return String(p.applicationType()); }, "");
@@ -783,9 +887,9 @@ function allApps() {
     }
   });
   if (!res.length) safe("listSB", function () {
-    var ctrl = C("SBApplicationController");
+    var ctrl = shared("SBApplicationController", "sharedInstance");
     if (!ctrl) return;
-    var list = toArray(ctrl.sharedInstance().allApplications());
+    var list = toArray(ctrl.allApplications());
     for (var i = 0; i < list.length; i++) {
       var a = list[i];
       if (safe("hidden", function () { return !!a.hasHiddenTag(); }, true)) continue;
@@ -803,18 +907,19 @@ function allApps() {
   return res;
 }
 function frontAppBundle() {
+  return tickCached("frontApp", frontAppBundleNow);
+}
+function frontAppBundleNow() {
   return safe("frontApp", function () {
-    var app = C("UIApplication").sharedApplication();
-    var cands = [];
-    if (app.respondsToSelector_("_accessibilityFrontMostApplication"))
-      cands.push(app._accessibilityFrontMostApplication());
-    var ctrl = C("SBApplicationController");
-    var shared = ctrl && ctrl.respondsToSelector_("sharedInstance") && ctrl.sharedInstance();
-    if (shared && shared.respondsToSelector_("frontmostApplication"))
-      cands.push(shared.frontmostApplication());
-    for (var i = 0; i < cands.length; i++) {
-      var b = bundleOfDisplay(cands[i]);
-      if (b) return b;
+    var app = shared("UIApplication", "sharedApplication");
+    if (app && app.respondsToSelector_("_accessibilityFrontMostApplication")) {
+      var b0 = bundleOfDisplay(app._accessibilityFrontMostApplication());
+      if (b0) return b0;
+    }
+    var ctrl = shared("SBApplicationController", "sharedInstance");
+    if (ctrl && ctrl.respondsToSelector_("frontmostApplication")) {
+      var b1 = bundleOfDisplay(ctrl.frontmostApplication());
+      if (b1) return b1;
     }
     return null;
   }, null);
@@ -1257,12 +1362,13 @@ function pickerGesture(action, g) {
 // ---------- 场景托管（按手机比例缩放，不改 App 的场景尺寸） ----------
 function sceneOf(bundle) {
   return safe("sceneOf", function () {
-    var mgr = C("FBSceneManager");
+    var mgr = shared("FBSceneManager", "sharedInstance");
     if (mgr) {
-      var usual = mgr.sharedInstance().sceneWithIdentifier_("sceneID:" + bundle + "-default");
+      var usual = mgr.sceneWithIdentifier_("sceneID:" + bundle + "-default");
       if (usual && usual.isValid()) return usual;
     }
-    var app = C("UIApplication").sharedApplication();
+    var app = shared("UIApplication", "sharedApplication");
+    if (!app) return null;
     var handles = toArray(app.sceneManager().externalApplicationSceneHandlesForBundleIdentifiers_([bundle]));
     for (var i = 0; i < handles.length; i++) {
       var sc = handles[i].sceneIfExists();
@@ -1289,6 +1395,7 @@ function sceneIdOf(scene) {
 // 判断某个场景是不是小窗正在托管的那一个：先比对象，再按场景标识里是否带 bundle（3.0.7：不再只靠 isEqual_）
 function sceneMatches(w, scene) {
   if (!w || !scene) return false;
+  if (scene === w.scene) return true; // 3.3.0：对象相同直接命中，不跨桥
   if (safe("sceneEq", function () { return !!scene.isEqual_(w.scene); }, false)) return true;
   var id = sceneIdOf(scene);
   if (id && w.bundle && id.indexOf(String(w.bundle)) >= 0) return true;
@@ -1312,9 +1419,9 @@ function sceneUpdate(scene, copy) {
     ownSceneUpdate--;
   }
 }
-function keepSceneActive(scene) {
+function keepSceneActive(scene, st) {
   return safe("keepScene", function () {
-    var settings = scene.settings();
+    var settings = st || scene.settings();
     if (!settings) return false;
     var bg = settings.respondsToSelector_("isForeground") && !settings.isForeground();
     var occ = settings.respondsToSelector_("isOccluded") && settings.isOccluded();
@@ -1477,10 +1584,28 @@ function applySceneOrientation(w, iface, force) {
 // 由场景当前状态算出小窗要显示的「正立画面」尺寸与显示旋转：
 //   · counter + 横屏：缓冲 sz[0]×sz[1] 是竖屏参考尺寸，画面要旋转（3 → -90°、4 → +90°，同 MWWindowView），显示尺寸 [sz[1], sz[0]]
 //   · 其它：显示尺寸 = 缓冲尺寸（竖屏裁掉顶部状态栏区域）
-function metricsFor(scene) {
-  var sz = sceneSize(scene);
-  var counter = sceneMode(scene) === SCENE_COUNTER_MODE;
-  var o = sceneContentOrientation(scene, counter);
+function metricsFor(scene, st) {
+  // 3.3.0：一次读齐 settings / clientSettings（原来 sceneSize / sceneMode / sceneContentOrientation 各读一遍）
+  var sz = null, counter = false, o = 1;
+  safe("metricsRead", function () {
+    var s2 = st || (scene && scene.settings());
+    if (!s2) return;
+    var f = s2.frame();
+    if (f && Number(f[2]) > 0 && Number(f[3]) > 0) sz = [Number(f[2]), Number(f[3])];
+    if (s2.respondsToSelector_("interfaceOrientationMode")) counter = Number(s2.interfaceOrientationMode()) === SCENE_COUNTER_MODE;
+    if (s2.respondsToSelector_("interfaceOrientation")) {
+      var v = Number(s2.interfaceOrientation());
+      if (v >= 1 && v <= 4) o = v;
+    }
+    if (counter && scene && scene.respondsToSelector_("clientSettings")) {
+      var cs = scene.clientSettings();
+      if (cs && cs.respondsToSelector_("interfaceOrientation")) {
+        var cv = Number(cs.interfaceOrientation());
+        if (cv >= 1 && cv <= 4) o = cv;
+      }
+    }
+  });
+  if (!sz) { var ls = logicalSize(); sz = [ls[0], ls[1]]; }
   var top = baseInsets().top;
   var crop = 0, dispW = sz[0], dispH = sz[1], rot = 0;
   if (counter && (o === 3 || o === 4)) {
@@ -1492,8 +1617,8 @@ function metricsFor(scene) {
   return { sz: sz, counter: counter, orient: o, crop: crop, dispW: Math.max(1, dispW), dispH: Math.max(1, dispH), rot: rot };
 }
 // 刷新小窗的显示尺寸 / 裁剪 / 旋转；返回是否发生了变化
-function refreshSceneMetrics(w) {
-  var m = metricsFor(w.scene);
+function refreshSceneMetrics(w, st) {
+  var m = metricsFor(w.scene, st);
   var changed = !w.sceneSize || !w.dispW ||
     Math.abs(m.sz[0] - w.sceneSize[0]) > 0.5 || Math.abs(m.sz[1] - w.sceneSize[1]) > 0.5 ||
     m.crop !== w.crop || m.rot !== (w.rot || 0) || m.orient !== (w.orient || 1) ||
@@ -1513,6 +1638,10 @@ function refreshSceneMetrics(w) {
 function acquireAssertion(w) {
   if (!w || !w.bundle) return;
   if (w.assertion) {
+    var nowA = Date.now();
+    var asDt = nowA - (w.assertAt || 0);
+    if (asDt >= 0 && asDt < 800) return; // 3.3.0：isValid 约 1 秒查一次就够
+    w.assertAt = nowA;
     var stillOk = safe("rbsValid", function () {
       if (typeof w.assertion.isValid === "function" || (w.assertion.respondsToSelector_ && w.assertion.respondsToSelector_("isValid")))
         return !!w.assertion.isValid();
@@ -1522,6 +1651,7 @@ function acquireAssertion(w) {
     w.assertion = null;
     log("[FloatWin] RBS assertion lost, re-acquiring for " + w.bundle);
   }
+  w.assertAt = Date.now();
   safe("rbs", function () {
     var ctrl = C("SBApplicationController");
     if (!ctrl) return;
@@ -1722,6 +1852,9 @@ function createNativeSceneView(w, scene, sz) {
 function setSceneViewFrames(w) {
   if (!w || !w.sceneSize) return;
   var sz = w.sceneSize;
+  // 3.3.0：场景视图引用 / 参考尺寸没变就不重复跨桥 setFrame（拖动窗口时每次都会走到这里）
+  if (w._svRef === w.pview && w._svW === sz[0] && w._svH === sz[1]) return;
+  w._svRef = w.pview; w._svW = sz[0]; w._svH = sz[1];
   if (w.pview) setFrame(w.pview, [0, 0, sz[0], sz[1]]);
   if (w.sceneInner) setFrame(w.sceneInner, [0, 0, sz[0], sz[1]]);
 }
@@ -1883,6 +2016,18 @@ function layoutWindow(w, frame, quiet, free) {
   var sizeChanged = !w.frame || Math.abs(width - w.frame[2]) > 0.5 || Math.abs(totalH - w.frame[3]) > 0.5;
   w.frame = [x, y, width, totalH];
 
+  // 3.3.0：只移动位置（拖窗口 / 拖迷你）时尺寸、缩放、裁剪、场景视图帧都没变，只挪 group，
+  // 不再每次触摸都重设 16 个子视图的 frame（拖动更跟手、跨桥调用大幅减少）
+  var layKey = width + "|" + totalH + "|" + w.dispW + "|" + w.dispH + "|" +
+    (w.sceneSize ? (w.sceneSize[0] + "x" + w.sceneSize[1]) : "") + "|" + (w.rot || 0) + "|" + (w.crop || 0);
+  if (w._layKey === layKey && w._layGroup === w.group) {
+    setFrame(w.group, w.frame);
+    kbReposition();
+    return;
+  }
+  w._layKey = layKey;
+  w._layGroup = w.group;
+
   setFrame(w.group, w.frame);
   setFrame(w.clip, [0, 0, width, totalH]);
   if (w.rim) setFrame(w.rim, [0, 0, width, totalH]);
@@ -1937,12 +2082,30 @@ function sceneHealthy(w) {
     return true;
   }, false);
 }
+// 3.3.0：低电量模式 / 机身过热（thermalState ≥ 2）时进一步降低后台维护开销（快照间隔放宽）
+function lowPower() {
+  var now = Date.now();
+  var lpDt = now - lowPowerAt;
+  if (lpDt >= 0 && lpDt < 5000) return lowPowerVal;
+  lowPowerAt = now;
+  lowPowerVal = false;
+  safe("lowPower", function () {
+    var pi = shared("NSProcessInfo", "processInfo");
+    if (!pi) return;
+    if (pi.respondsToSelector_("isLowPowerModeEnabled") && pi.isLowPowerModeEnabled()) lowPowerVal = true;
+    if (pi.respondsToSelector_("thermalState") && Number(pi.thermalState()) >= 2) lowPowerVal = true;
+  });
+  return lowPowerVal;
+}
 // 定期给「当前正常画面」留一张快照（放在 shield 里，平时隐藏）。只在小窗健康、没在拖动缩放、没在旋转时截。
+// 3.3.0：间隔从 800ms 放宽到 3.5s（低电量 / 过热 9s）——快照本身要 GPU 离屏渲染，是常驻小窗时最大的额外开销。
 function refreshSnap(w) {
   if (!w || !w.clip || !w.shield || w.releasing || w.mode !== "win") return;
   var now = Date.now();
   if (now < rotHoldUntil || w.shieldOn || w.drag || w.resize || w.navOpen) return;
-  if (w.snapAt && now - w.snapAt < 800) return;
+  var gap = lowPower() ? SNAP_GAP_LOWPOWER_MS : SNAP_GAP_MS;
+  var snapDt = now - w.snapAt;
+  if (w.snapAt && snapDt >= 0 && snapDt < gap) return;
   if (!sceneHealthy(w)) return;
   w.snapAt = now;
   var v = safe("snapCapture", function () { return w.clip.snapshotViewAfterScreenUpdates_(false); }, null);
@@ -1979,6 +2142,7 @@ function showShield(w, why) {
 // hook 里（可能是系统任意时机）不要直接动 UI：立刻排到下一个主队列周期显示遮挡
 function requestShield(w, why) {
   if (!w || !w.shield || w.releasing || w.mode !== "win") return;
+  if (w.needShield) return; // 3.3.0：同一轮里多次请求只排一个主队列回调（减少定时器与重复工作）
   w.needShield = why || "switch";
   safe("reqShield", function () {
     after(0, function () {
@@ -2243,7 +2407,7 @@ function fullscreenWindow(w, why) {
   log("[FloatWin] fullscreen " + b + " (" + why + ")");
   closeWindow(w, true);
   var ok = safe("launchFull", function () {
-    C("UIApplication").sharedApplication().launchApplicationWithIdentifier_suspended_(b, false);
+    shared("UIApplication", "sharedApplication").launchApplicationWithIdentifier_suspended_(b, false);
     return true;
   }, false);
   if (!ok) showToast("无法全屏打开 " + appName(b));
@@ -2272,9 +2436,11 @@ function ensureDelZone() {
 function showDelZone(near, hot) {
   var v = ensureDelZone();
   if (!v) return;
+  near = !!near;
+  if (near && !delShown) safe("delFront", function () { stage.bringSubviewToFront_(v); });
+  delShown = near;
   setHidden(v, !near);
   if (near) {
-    safe("delFront", function () { stage.bringSubviewToFront_(v); });
     if (delHot !== !!hot) {
       delHot = !!hot;
       setBg(v, hot ? rgba(1, 0.23, 0.19, 0.96) : rgba(1, 0.23, 0.19, 0.62));
@@ -2286,6 +2452,7 @@ function showDelZone(near, hot) {
 function hideDelZone() {
   if (delZone) setHidden(delZone, true);
   delHot = false;
+  delShown = false;
 }
 
 // ---------- 创建 / 打开 / 关闭小窗 ----------
@@ -2455,7 +2622,7 @@ function openWindow(bundle) {
   if (scene) { createWindow(bundle, scene); return; }
   pendingOpen = bundle;
   var launched = safe("launchApp", function () {
-    C("UIApplication").sharedApplication().launchApplicationWithIdentifier_suspended_(bundle, true);
+    shared("UIApplication", "sharedApplication").launchApplicationWithIdentifier_suspended_(bundle, true);
     return true;
   }, false);
   if (!launched) {
@@ -2492,7 +2659,9 @@ function teardownWindow(w, keepForeground) {
   w.resizeSeq = (w.resizeSeq || 0) + 1;
   w.reqOrient = 0; w.reqAt = 0; w.unsupportedOrient = 0; w.orientLog = "";
   if (w.assertion) { safe("rbsInv", function () { w.assertion.invalidate(); }); w.assertion = null; }
+  if (w.snap) { removeView(w.snap); w.snap = null; }
   removeView(w.group);
+  if (hiddenSeen) hiddenSeen.clear(); // 3.3.0：清掉去重表，避免关窗后还持有视图引用
   unregisterSceneForeground(w);
   if (w.usedNativeView) {
     // 3.2.0：SpringBoard 场景视图 / 控制器要 invalidate，否则下次再开同一个 App 会复用坏掉的视图
@@ -2804,7 +2973,7 @@ function lockKeyboard(w) {
   if ((w.lockTries || 0) > 12) return;
   w.lockTries = (w.lockTries || 0) + 1;
   var lock = safe("kbLock", function () {
-    var app = C("UIApplication").sharedApplication();
+    var app = shared("UIApplication", "sharedApplication");
     if (!app.respondsToSelector_("keyboardFocusController")) return null;
     var focus = app.keyboardFocusController();
     var Target = C("SBKeyboardFocusTarget");
@@ -2833,8 +3002,8 @@ function unlockKeyboard(w) {
 function isOwnHostWindow(winObj) {
   if (!winObj || !host) return false;
   if (winObj === host) return true;
-  if (safe("ownHostEq", function () { return !!winObj.isEqual_(host); }, false)) return true;
-  return Number(safe("ownHostTag", function () { return winObj.tag(); }, -1)) === HOST_TAG;
+  try { if (Number(winObj.tag()) === HOST_TAG) return true; } catch (e) {}
+  try { return !!winObj.isEqual_(host); } catch (e2) { return false; }
 }
 safe("kbFocusHookA", function () {
   if (!C("SBKeyboardFocusCoordinator")) return;
@@ -2875,9 +3044,10 @@ safe("sceneHook", function () {
   hook("FBScene", "updateSettings:withTransitionContext:completion:", function (scene, orig, settings) {
     if (ownSceneUpdate > 0) return orig();
     var w = win;
-    if (!active || !w || w.releasing || !w.scene || !settings || isLockScreen()) return orig();
-    // 3.0.7：按场景标识（含 bundle）匹配，不再只依赖 scene.isEqual_(w.scene)
-    if (!sceneMatches(w, scene)) return orig();
+    if (!active || !w || w.releasing || !w.scene || !settings) return orig();
+    // 3.3.0：先用对象比较快速排除无关场景，再查标识；锁屏检查放在匹配之后（原来每次系统场景更新都要查锁屏）
+    if (scene !== w.scene && !sceneMatches(w, scene)) return orig();
+    if (isLockScreen()) return orig();
     var patch = safe("hostedPatch", function () {
       var bg = settings.respondsToSelector_("isForeground") && !settings.isForeground();
       var occ = settings.respondsToSelector_("isOccluded") && settings.isOccluded();
@@ -2902,20 +3072,25 @@ safe("sceneHook", function () {
 
 // 场景设置对象的标识（给下面的 hook 判断是不是托管中的那个 App）
 function settingsIdentifier(obj) {
+  // 3.3.0：整个探测过程一次 try 包住（原来每个选择器都套一层 safe，系统频繁调 setDeactivationReasons: 时开销很大）
   return safe("setId", function () {
     if (!obj) return "";
     var names = ["identifier", "_identifier", "_sceneIdentifier", "sceneIdentifier", "_bundleIdentifier", "persistentIdentifier", "_sceneID", "sceneID"];
     for (var i = 0; i < names.length; i++) {
       var sel = names[i];
-      var has = safe("setIdHas", function () { return !!obj.respondsToSelector_(sel); }, false);
-      if (!has) continue;
-      var v = safe("setIdCall", function () { return obj.call(sel); }, null);
-      if (v) return String(v);
+      if (typeof obj.respondsToSelector_ !== "function" || !obj.respondsToSelector_(sel)) continue;
+      var v = (typeof obj.call === "function") ? obj.call(sel) : (typeof obj[sel] === "function" ? obj[sel]() : null);
+      if (v) {
+        var sv = String(v);
+        if (sv && sv !== "null" && sv !== "undefined") return sv;
+      }
     }
     var keys = ["_identifier", "_sceneIdentifier", "_bundleIdentifier"];
-    for (var k = 0; k < keys.length; k++) {
-      var vv = safe("setIdKvc", function () { return obj.valueForKey_(keys[k]); }, null);
-      if (vv) return String(vv);
+    if (typeof obj.valueForKey_ === "function") {
+      for (var k = 0; k < keys.length; k++) {
+        var vv = obj.valueForKey_(keys[k]);
+        if (vv) return String(vv);
+      }
     }
     return "";
   }, "");
@@ -3007,59 +3182,69 @@ function resyncRelToFrame(w) {
 // ---------- 维护循环 ----------
 function maintainWindow() {
   var w = win;
-  if (!w || w.releasing) return;
+  if (!w || w.releasing || inMaintain) return;
   if (Date.now() < rotHoldUntil) return; // 3.1.0：系统旋转过渡期间不碰托管场景
-  var valid = safe("sceneValid", function () { return !!(w.scene && w.scene.isValid()); }, false);
-  if (!valid) {
-    var replacement = sceneOf(w.bundle);
-    if (replacement && !w.drag && !w.resize && attachScene(w, replacement)) {
-      refreshSceneMetrics(w);
-      if (w.mode === "win") { resyncRelToFrame(w); layoutWindow(w, frameFromRel(w)); saveRel(w); }
-      log("[FloatWin] scene reattached " + w.bundle);
+  inMaintain = true;
+  try {
+    var valid = safe("sceneValid", function () { return !!(w.scene && w.scene.isValid()); }, false);
+    if (!valid) {
+      var replacement = sceneOf(w.bundle);
+      if (replacement && !w.drag && !w.resize && attachScene(w, replacement)) {
+        refreshSceneMetrics(w);
+        if (w.mode === "win") { resyncRelToFrame(w); layoutWindow(w, frameFromRel(w)); saveRel(w); }
+        log("[FloatWin] scene reattached " + w.bundle);
+      }
+      return;
     }
-    return;
-  }
-  if (keepSceneActive(w.scene)) { w.forward = true; requestShield(w, "keep active"); }
-  acquireAssertion(w); // 断言失效会自动重挂（3.0.7）
-  // 前台 App 刚切到别的 App：先盖住一帧正常画面，再把托管场景推回前台 / 清 deactivation / 清 occluded。
-  // 3.1.0：不再每 0.9s 无脑推一次 updateSettings（反复重置场景设置本身也会让画面闪一下），
-  // 只在场景真的不健康（keepSceneActive）或前台 App 变化时才推。
-  var fb = frontAppBundle();
-  var prevFront = lastFrontSeen;
-  var frontChanged = (fb || "") !== prevFront;
-  if (frontChanged) lastFrontSeen = fb || "";
-  if (frontChanged && prevFront) {
-    if (fb && fb !== w.bundle) requestShield(w, "app switch");
-    pushForeground(w, true);
-  }
-  if (refreshSceneMetrics(w)) {
-    setSceneViewFrames(w);
-    if (w.mode === "win" && !w.drag && !w.resize) {
-      resyncRelToFrame(w);
-      layoutWindow(w, frameFromRel(w), true);
-      saveRel(w);
+    // 3.3.0：场景设置只取一次，给 keepSceneActive / refreshSceneMetrics 共用（原来各自再取 3~5 次）
+    var st = null;
+    safe("mtSettings", function () { st = w.scene.settings(); });
+    if (keepSceneActive(w.scene, st)) { w.forward = true; requestShield(w, "keep active"); }
+    acquireAssertion(w); // 断言失效会自动重挂（3.0.7）
+    // 前台 App 刚切到别的 App：先盖住一帧正常画面，再把托管场景推回前台 / 清 deactivation / 清 occluded。
+    // 3.1.0：不再每 0.9s 无脑推一次 updateSettings（反复重置场景设置本身也会让画面闪一下），
+    // 只在场景真的不健康（keepSceneActive）或前台 App 变化时才推。
+    var fb = frontAppBundle();
+    var prevFront = lastFrontSeen;
+    var frontChanged = (fb || "") !== prevFront;
+    if (frontChanged) lastFrontSeen = fb || "";
+    if (frontChanged && prevFront) {
+      if (fb && fb !== w.bundle) requestShield(w, "app switch");
+      pushForeground(w, true);
     }
-    log("[FloatWin] scene metrics " + Math.round(w.dispW) + "x" + Math.round(w.dispH) + (w.rot ? (" rot " + w.rot) : "") + " (" + w.bundle + ")");
-  }
-  // 请求的方向还没被 App 接受（异步生效，或 App 迟疑）→ 约 1 秒重试一次（同 MilkyWay followContentOrientation）
-  if (w.reqOrient && w.orient !== w.reqOrient && Date.now() - (w.reqAt || 0) > 900) {
-    applySceneOrientation(w, orientation.iface, true);
-    if (refreshSceneMetrics(w)) {
+    if (refreshSceneMetrics(w, st)) {
       setSceneViewFrames(w);
       if (w.mode === "win" && !w.drag && !w.resize) {
         resyncRelToFrame(w);
         layoutWindow(w, frameFromRel(w), true);
         saveRel(w);
       }
-      log("[FloatWin] scene followed " + w.orient + " for " + w.bundle);
+      log("[FloatWin] scene metrics " + Math.round(w.dispW) + "x" + Math.round(w.dispH) + (w.rot ? (" rot " + w.rot) : "") + " (" + w.bundle + ")");
     }
+    // 请求的方向还没被 App 接受（异步生效，或 App 迟疑）→ 约 1 秒重试一次（同 MilkyWay followContentOrientation）
+    if (w.reqOrient && w.orient !== w.reqOrient && Date.now() - (w.reqAt || 0) > 900) {
+      applySceneOrientation(w, orientation.iface, true);
+      // 3.3.0：这里场景设置刚被改写，必须重新读一次（不能用本轮开头缓存的 st）
+      if (refreshSceneMetrics(w)) {
+        setSceneViewFrames(w);
+        if (w.mode === "win" && !w.drag && !w.resize) {
+          resyncRelToFrame(w);
+          layoutWindow(w, frameFromRel(w), true);
+          saveRel(w);
+        }
+        log("[FloatWin] scene followed " + w.orient + " for " + w.bundle);
+      }
+    }
+    if (Pbool("keyboard", true)) lockKeyboard(w);
+    else if (w.keyboardLock) unlockKeyboard(w);
+    kbReposition(); // 3.0.9：输入法跟着小窗位置 / 大小
+    // 3.1.0：遮挡层超时兜底 + 定期缓存一帧正常画面
+    var shDt = Date.now() - (w.shieldAt || 0);
+    if (w.shieldOn && shDt > 1500) hideShield(w);
+    refreshSnap(w);
+  } finally {
+    inMaintain = false;
   }
-  if (Pbool("keyboard", true)) lockKeyboard(w);
-  else if (w.keyboardLock) unlockKeyboard(w);
-  kbReposition(); // 3.0.9：输入法跟着小窗位置 / 大小
-  // 3.1.0：遮挡层超时兜底 + 定期缓存一帧正常画面
-  if (w.shieldOn && Date.now() - (w.shieldAt || 0) > 1500) hideShield(w);
-  refreshSnap(w);
 }
 
 // ---------- 开关与生命周期 ----------
@@ -3083,6 +3268,8 @@ function disableAll() {
   // 关键：jinsb 关闭开关时不会再执行脚本里的 hook（hitTest 不再穿透），宿主窗口若还留着就会吞掉
   // 全屏的触摸，桌面/App 都滑不动。所以关掉插件时把宿主窗口一起隐藏，重新开启时再显示。
   setHostVisible(false);
+  if (hiddenSeen) hiddenSeen.clear();
+  tickCache = null;
   log("[FloatWin] disabled");
 }
 onSwitch(function (on) {
@@ -3107,49 +3294,68 @@ after(0.8, function () {
   applyActive();
   if (active && holder) showToast("FloatWin v" + FW_VERSION + " 已注入");
 });
-// 方向监测（0.25s 一次，只读方向，开销很小）
+// 方向监测（0.25s 一次）：3.3.0 起空闲时降到约 0.5s 一次，有窗口 / 面板 / 交互时保持 0.25s；
+// 同一周期内的屏幕尺寸、界面方向、前台 App、锁屏状态、安全区只读一次（tickCache），不再重复跨桥。
 every(0.25, function () {
   if (!active || !stage) return;
-  if (isLockScreen()) return;
-  checkOrientation();
-  if (Date.now() < rotHoldUntil) return;
-  normalizeHost();
-  // 3.1.0：前台 App 变化时尽快盖住防黑屏快照（不等 0.5s 维护循环；真正推场景仍在 maintainWindow）
-  if (win && !win.releasing && win.mode === "win") {
-    var fbn = frontAppBundle() || "";
-    if (fbn && shieldFrontSeen && fbn !== shieldFrontSeen && fbn !== win.bundle) requestShield(win, "app switch");
-    if (fbn) shieldFrontSeen = fbn;
+  var now = Date.now();
+  var engaged = !!win || !!picker || !!handleDrag || rotHidHost || now < rotHoldUntil;
+  var tickDt = now - lastOrientTickAt;
+  if (!engaged && tickDt >= 0 && tickDt < 320) return;
+  lastOrientTickAt = now;
+  beginTick();
+  try {
+    if (isLockScreen()) return;
+    checkOrientation();
+    if (Date.now() < rotHoldUntil) return;
+    // 3.1.0：前台 App 变化时尽快盖住防黑屏快照（不等 0.5s 维护循环；真正推场景仍在 maintainWindow）
+    if (win && !win.releasing && win.mode === "win") {
+      var fbn = frontAppBundle() || "";
+      if (fbn && shieldFrontSeen && fbn !== shieldFrontSeen && fbn !== win.bundle) requestShield(win, "app switch");
+      if (fbn) shieldFrontSeen = fbn;
+    }
+  } finally {
+    endTick();
   }
 });
 every(0.5, function () {
   if (!active) return;
-  if (Date.now() < rotHoldUntil) return; // 3.1.0：系统旋转过渡期间不重排、也不把临时隐藏的宿主窗口提前显示出来
-  if (!ensureHost()) return;
-  normalizeHost();
-  ensureStageAttached();
-  var ps = physScreen();
-  if (!lastPhys || ps[2] !== lastPhys[2] || ps[3] !== lastPhys[3]) {
-    lastPhys = ps;
-    checkOrientation();   // 窗口坐标系尺寸变了：可能 rot / 逻辑尺寸也要跟着变
-    safe("hostResize", function () { holder.setFrame_([0, 0, ps[2], ps[3]]); });
-    applyStageGeometry();
-    layoutHandle();
-    if (picker) { closePicker(); openPicker(); }
-    if (win) { if (win.mode === "win") layoutWindow(win, frameFromRel(win)); else layoutMini(win); }
+  beginTick();
+  try {
+    // 3.3.0：锁屏时直接走隐藏 / 收起分支，不再做宿主巡检、场景维护、快照等一切工作（省电）
+    if (isLockScreen()) {
+      if (handleView) setHidden(handleView, true);
+      if (win) {
+        setHidden(win.group, true);
+        if (win.mini) setHidden(win.mini, true);
+      }
+      if (picker) closePicker();
+      if (win && win.navOpen) closeNav(win);
+      hideDelZone();
+      return;
+    }
+    if (Date.now() < rotHoldUntil) return; // 3.1.0：系统旋转过渡期间不重排、也不把临时隐藏的宿主窗口提前显示出来
+    if (!ensureHost()) return;
+    ensureStageAttached();
+    var ps = physScreen();
+    if (!lastPhys || ps[2] !== lastPhys[2] || ps[3] !== lastPhys[3]) {
+      lastPhys = ps;
+      checkOrientation();   // 窗口坐标系尺寸变了：可能 rot / 逻辑尺寸也要跟着变
+      safe("hostResize", function () { holder.setFrame_([0, 0, ps[2], ps[3]]); });
+      applyStageGeometry();
+      layoutHandle();
+      if (picker) { closePicker(); openPicker(); }
+      if (win) { if (win.mode === "win") layoutWindow(win, frameFromRel(win)); else layoutMini(win); }
+    }
+    if (handleView) setHidden(handleView, false);
+    if (win) {
+      setHidden(win.group, win.mode === "mini");
+      if (win.mini) setHidden(win.mini, win.mode !== "mini");
+    }
+    maintainWindow();
+  } finally {
+    endTick();
   }
-  var locked = isLockScreen();
-  if (handleView) setHidden(handleView, locked);
-  if (win) {
-    setHidden(win.group, locked || win.mode === "mini");
-    if (win.mini) setHidden(win.mini, locked || win.mode !== "mini");
-  }
-  if (locked) {
-    if (picker) closePicker();
-    if (win && win.navOpen) closeNav(win);
-    hideDelZone();
-    return;
-  }
-  maintainWindow();
 });
 safe("genOrient", function () {
   var d = C("UIDevice").currentDevice();
