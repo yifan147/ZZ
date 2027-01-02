@@ -1,32 +1,42 @@
-// FloatWin 1.1.0 — jinsb 悬浮小窗插件（iPhone 14 / iOS 27.0 优先适配）
+// FloatWin 2.0.0 — jinsb 悬浮小窗插件（vivo OriginOS 小窗风格 / iPhone 14 / iOS 27.0 适配）
 //
 // 原理：在 SpringBoard 里建一个触控穿透的宿主窗口（SBFTouchPassThroughWindow，windowLevel 2001），
 // 把另一个 App 的 FBScene 用 FBScene.uiPresentationManager 的 presenter 托管进一个可拖动的小窗，
 // 再把整幅画面按「手机比例」缩放塞进小窗（不修改 App 的场景尺寸，所以 App 排版正常、不会乱）。
 // 画面是真实运行中的 App（可触控、会刷新），不是截图。
 //
-// 交互：
-//   - 贴在屏幕侧边的「小白条」：直接上下拖动可以移动它的位置（设置里可换到左边）
+// 交互（对照 vivo OriginOS 小窗）：
+//   - 贴在屏幕侧边的「小白条」：直接上下拖动可移动位置（设置里可换到左边）
 //   - 长按小白条，再往屏幕里滑出去：弹出选择面板，选要放进小窗的 App
-//   - 小窗顶部中间「•••」（白底）：点一下弹出「关闭 / 放大 / 缩小」菜单，长按并拖动移动小窗
-//   - 小窗左下角「↙」：长按后往左下（外）拉变大，往右上（里）拉变小
+//   - 小窗内容铺满圆角窗口（无标题栏），顶部正中悬浮一条白色指示条：点按展开三个按钮
+//     「全屏 / 最小化 / 关闭」；按住指示条拖动可自由移动小窗
+//   - 拖到屏幕底部（出现红色「松手关闭小窗」）松手即关闭
+//   - 拖到屏幕左/右边缘松手：侧边挂起，收成迷你小窗（设置里可关）
+//   - 迷你小窗：App 图标贴边的小圆球，可拖动；单击恢复小窗，双击进入全屏
+//   - 缩放：拖小窗左 / 右 / 下边沿，或左下角「↙」圆钮（长按后往外拉变大、往里拉变小），等比缩放；
+//     缩到最小极限再继续往里拉 → 迷你小窗；放到最大极限再继续往外拉 → 全屏
 //
 // 脚本运行在 SpringBoard，重启 / respring 后失效，需要重新打开 jinsb 注入。
 
-var FW_VERSION = "1.1.0";
+var FW_VERSION = "2.0.0";
 var FW_ID = "com.jinsb.floatwin";
 var FW_PREFIX = "fw.";
 var GT_CLASS = "SBCaptureHardwareButton";
 var GT_ACTION = "_captureButtonGestureRecognizerAction:";
-var BAR_H = 32;
-var WIN_RADIUS = 22;
+var WIN_RADIUS = 26;
 var PICK_PER_PAGE = 20;
-var SIZE_LEVELS = [0.40, 0.50, 0.64, 0.80]; // 菜单「放大 / 缩小」的档位：小窗宽度占屏宽比例
+var SIZE_LEVELS = [0.40, 0.50, 0.64, 0.80]; // 宽度档位：小窗宽度占屏宽比例
 var DEFAULT_LEVEL = 1;
-var MIN_W_RATIO = 0.26, MAX_W_RATIO = 0.93;  // 左下角拖动缩放的上下限
+var MIN_W_RATIO = 0.26, MAX_W_RATIO = 0.93;  // 拖边沿缩放的上下限
+var OVER_PULL = 18;                          // 超过最小/最大极限多少 pt 触发 迷你 / 全屏
 var HANDLE_W = 8, HANDLE_ACTIVE_W = 12, HANDLE_H = 54, HANDLE_PULL = 30; // 侧边小白条
 var GRIP_SIZE = 26;                          // 小窗左下角缩放把手
-var DOTS_W = 56, DOTS_H = 26;                // 顶部中间三个点的热区
+var EDGE = 12;                               // 左/右/下边沿拖拽缩放热区厚度
+var NAV_HIT_W = 56, NAV_HIT_H = 26, NAV_TOP = 4; // 顶部指示条热区
+var NAV_PILL_W = 38, NAV_PILL_H = 5;         // 顶部指示条白色短横
+var NAV_BTN = 30, NAV_GAP = 8, NAV_BTN_TOP = 5;  // 三个按钮
+var MINI = 54, MINI_ICON = 42, MINI_MARGIN = 4;  // 迷你小窗
+var BOTTOM_ZONE = 92;                        // 拖到底部多少范围内算「删除区」的参考值
 
 var active = false;
 var switchOn = true;
@@ -46,6 +56,7 @@ var pendingOpen = null;
 var presenterSeq = 0;
 var lastScreen = null;
 var toastView = null;
+var delZone = null;        // 拖动时底部「松手关闭小窗」提示
 var lastDragAt = 0;
 var ownSceneUpdate = 0; // >0：这次 updateSettings 是我们自己发的，hook 原样放行
 
@@ -124,7 +135,7 @@ function label(frame, text, size, color, align) {
     if (color) l.setTextColor_(color);
     l.setTextAlignment_(align || 0);
     l.setNumberOfLines_(1);
-    if (l.respondsToSelector_("setAdjustsFontSizeToFitWidth_")) l.setAdjustsFontSizeToFitWidth_(true);
+    if (l.respondsToSelector_("setAdjustsFontSizeToFitWidth:")) l.setAdjustsFontSizeToFitWidth_(true);
     l.setUserInteractionEnabled_(false);
   });
   return l;
@@ -274,21 +285,26 @@ function dispatchGesture(name, g) {
   if (name === FW_PREFIX + "handle.pull") { handlePull(g); return; }
   if (name === FW_PREFIX + "handle.move") { handleMove(g); return; }
   if (name === FW_PREFIX + "win.gripDrag") { gripDrag(g); return; }
-  if (name === FW_PREFIX + "win.dotTap") {
+  if (name === FW_PREFIX + "win.edge") { edgeDrag(g); return; }
+  if (name === FW_PREFIX + "win.nav.tap") {
     if (gState(g) === 3) {
-      if (Date.now() - lastDragAt < 380) return;
-      toggleMenu(win);
+      if (Date.now() - lastDragAt < 320) return;
+      toggleNav(win);
     }
     return;
   }
-  if (name === FW_PREFIX + "win.dotDrag") {
-    dotDrag(g);
+  if (name === FW_PREFIX + "win.nav.drag") { navDrag(g); return; }
+  if (name.indexOf(FW_PREFIX + "win.nav.") === 0) {
+    if (gState(g) === 3) navAction(name.substring((FW_PREFIX + "win.nav.").length));
     return;
   }
-  if (name.indexOf(FW_PREFIX + "win.menu.") === 0) {
-    if (gState(g) === 3) menuAction(name.substring((FW_PREFIX + "win.menu.").length));
+  if (name === FW_PREFIX + "win.blank") {
+    if (gState(g) === 3 && win && win.navOpen) closeNav(win);
     return;
   }
+  if (name === FW_PREFIX + "win.miniDrag") { miniDrag(g); return; }
+  if (name === FW_PREFIX + "win.miniTap") { miniTap(g); return; }
+  if (name === FW_PREFIX + "win.miniDouble") { miniDouble(g); return; }
   if (name.indexOf(FW_PREFIX + "pick.") === 0) {
     pickerGesture(name.substring((FW_PREFIX + "pick.").length), g);
     return;
@@ -795,45 +811,67 @@ function attachScene(w, scene) {
   });
   var sz = sceneSize(scene);
   w.sceneSize = sz;
-  w.aspect = sz[1] / sz[0];
+  w.aspect = Math.max(1, sz[1] - (w.crop || 0)) / Math.max(1, sz[0]);
   setFrame(pview, [0, 0, sz[0], sz[1]]);
   w.box.addSubview_(pview);
   if (w.presenter) { unlockKeyboard(w); removeView(w.pview); stopPresenter(w.presenter); }
   w.scene = scene;
-  w.forward = forwarded;
+  w.forward = true; // 场景已由我们托管：无论接手时是否已在前台，关闭小窗时都要负责放回后台
   w.pview = pview;
   w.presenter = presenter;
   return true;
 }
 
-// ---------- 小窗 ----------
+// ---------- 小窗布局 ----------
+function widthLimits() {
+  var sc = screenRect();
+  return {
+    min: Math.max(110, sc[2] * MIN_W_RATIO),
+    max: Math.min(sc[2] - 12, sc[2] * MAX_W_RATIO)
+  };
+}
+function contentHeightFor(w, width) {
+  var cropH = Math.max(1, w.sceneSize[1] - w.crop);
+  return width * cropH / Math.max(1, w.sceneSize[0]);
+}
 function layoutWindow(w, frame, quiet) {
   if (!w || w.releasing) return;
   var sc = lastScreen || screenRect(), ins = safeInsets();
-  var minW = Math.max(110, sc[2] * MIN_W_RATIO);
-  var width = clamp(Number(frame[2]) || (sc[2] * SIZE_LEVELS[DEFAULT_LEVEL]), minW, sc[2] - 12);
-  var maxTotalH = Math.max(200, sc[3] - ins.top - ins.bottom - 8);
-  var contentH = width * w.aspect;
-  if (BAR_H + contentH > maxTotalH) {
-    width = Math.max(100, (maxTotalH - BAR_H) / w.aspect);
-    contentH = width * w.aspect;
+  var lim = widthLimits();
+  var width = clamp(Number(frame[2]) || (sc[2] * SIZE_LEVELS[DEFAULT_LEVEL]), lim.min, lim.max);
+  var maxTotalH = Math.max(160, sc[3] - ins.top - ins.bottom - 8);
+  var contentH = contentHeightFor(w, width);
+  if (contentH > maxTotalH) {
+    var fitW = maxTotalH * Math.max(1, w.sceneSize[0]) / Math.max(1, w.sceneSize[1] - w.crop);
+    width = clamp(fitW, lim.min, lim.max);
+    contentH = contentHeightFor(w, width);
   }
-  var totalH = BAR_H + contentH;
+  var totalH = contentH;
   var x = clamp(Number(frame[0]) || 0, 6, Math.max(6, sc[2] - width - 6));
   var y = clamp(Number(frame[1]) || 0, ins.top, Math.max(ins.top, sc[3] - ins.bottom - totalH - 2));
   var sizeChanged = !w.frame || Math.abs(width - w.frame[2]) > 0.5 || Math.abs(totalH - w.frame[3]) > 0.5;
   w.frame = [x, y, width, totalH];
 
   setFrame(w.group, w.frame);
-  setFrame(w.bar, [0, 0, width, BAR_H]);
-  setFrame(w.clip, [0, BAR_H, width, contentH]);
-  if (w.dots) setFrame(w.dots, [(width - DOTS_W) / 2, (BAR_H - DOTS_H) / 2, DOTS_W, DOTS_H]);
-  if (w.dotsLabel) setFrame(w.dotsLabel, [0, 0, DOTS_W, DOTS_H]);
+  setFrame(w.clip, [0, 0, width, totalH]);
+  if (w.edgeL) setFrame(w.edgeL, [0, 6, EDGE, Math.max(10, totalH - 12)]);
+  if (w.edgeR) setFrame(w.edgeR, [width - EDGE, 6, EDGE, Math.max(10, totalH - 12)]);
+  if (w.edgeB) setFrame(w.edgeB, [0, totalH - EDGE, width, EDGE]);
   if (w.grip) setFrame(w.grip, [6, totalH - GRIP_SIZE - 6, GRIP_SIZE, GRIP_SIZE]);
+  if (w.nav) setFrame(w.nav, [(width - NAV_HIT_W) / 2, NAV_TOP, NAV_HIT_W, NAV_HIT_H]);
+  if (w.navPill) setFrame(w.navPill, [(NAV_HIT_W - NAV_PILL_W) / 2, (NAV_HIT_H - NAV_PILL_H) / 2, NAV_PILL_W, NAV_PILL_H]);
+  if (w.btnFull && w.btnMin && w.btnClose) {
+    var bw = NAV_BTN * 3 + NAV_GAP * 2;
+    var bx = (width - bw) / 2;
+    setFrame(w.btnFull, [bx, NAV_BTN_TOP, NAV_BTN, NAV_BTN]);
+    setFrame(w.btnMin, [bx + NAV_BTN + NAV_GAP, NAV_BTN_TOP, NAV_BTN, NAV_BTN]);
+    setFrame(w.btnClose, [bx + (NAV_BTN + NAV_GAP) * 2, NAV_BTN_TOP, NAV_BTN, NAV_BTN]);
+  }
 
-  var scale = width / w.sceneSize[0];
+  // 内容：裁掉顶部状态栏区域，App 画面铺满整个圆角窗口
+  var scale = width / Math.max(1, w.sceneSize[0]);
   safe("boxLayout", function () {
-    w.box.setBounds_([0, 0, w.sceneSize[0], w.sceneSize[1]]);
+    w.box.setBounds_([0, w.crop, w.sceneSize[0], Math.max(1, w.sceneSize[1] - w.crop)]);
     w.box.setTransform_([scale, 0, 0, scale, 0, 0]);
     w.box.setCenter_([width / 2, contentH / 2]);
   });
@@ -848,75 +886,299 @@ function layoutWindow(w, frame, quiet) {
   if (sizeChanged && !quiet) log("[FloatWin] layout " + Math.round(width) + "x" + Math.round(totalH) + " at " + Math.round(x) + "," + Math.round(y));
 }
 
+// ---------- 顶部指示条与三个按钮（全屏 / 最小化 / 关闭） ----------
+function navButton(symbol, fallback, iconColor, bg, action) {
+  var size = NAV_BTN;
+  var v = plainView([0, 0, size, size], bg, size / 2);
+  if (!v) return null;
+  v.setUserInteractionEnabled_(true);
+  var img = null;
+  safe("navSymbol", function () {
+    var UI = C("UIImage");
+    if (UI && typeof UI.systemImageNamed_ === "function") img = UI.systemImageNamed_(symbol);
+  });
+  if (img) {
+    safe("navIcon", function () {
+      var IV = C("UIImageView");
+      if (!IV) return;
+      var s = 15;
+      var iv = IV.alloc().initWithFrame_([(size - s) / 2, (size - s) / 2, s, s]);
+      iv.setImage_(img);
+      iv.setContentMode_(4);
+      iv.setUserInteractionEnabled_(false);
+      if (typeof iv.setTintColor_ === "function") iv.setTintColor_(iconColor);
+      v.addSubview_(iv);
+    });
+  } else {
+    var lb = label([0, 0, size, size], fallback, 16, iconColor, 1);
+    if (lb) v.addSubview_(lb);
+  }
+  addGesture("UITapGestureRecognizer", FW_PREFIX + "win.nav." + action, v);
+  return v;
+}
+function openNav(w) {
+  if (!w || w.releasing || w.mode !== "win" || w.navOpen) return;
+  w.navOpen = true;
+  setHidden(w.nav, true);
+  setHidden(w.btnFull, false);
+  setHidden(w.btnMin, false);
+  setHidden(w.btnClose, false);
+  log("[FloatWin] nav opened");
+}
+function closeNav(w) {
+  if (!w || !w.navOpen) return;
+  w.navOpen = false;
+  setHidden(w.nav, false);
+  setHidden(w.btnFull, true);
+  setHidden(w.btnMin, true);
+  setHidden(w.btnClose, true);
+}
+function toggleNav(w) {
+  if (!w || w.releasing || w.mode !== "win" || isLockScreen()) return;
+  if (w.navOpen) closeNav(w);
+  else openNav(w);
+}
+function navAction(action) {
+  var w = win;
+  if (!w || w.releasing) return;
+  if (w.navOpen) closeNav(w);
+  if (action === "close") { closeWindow(w, false); return; }
+  if (action === "min") { minimizeWindow(w); return; }
+  if (action === "full") { fullscreenWindow(w, "button"); return; }
+}
+
+// ---------- 迷你小窗（贴边小圆球：单击恢复、双击全屏、可拖动） ----------
+function miniBounds() {
+  var sc = screenRect(), ins = safeInsets();
+  var topMin = ins.top + MINI_MARGIN;
+  var topMax = Math.max(topMin, sc[3] - ins.bottom - MINI_MARGIN - MINI);
+  return { sc: sc, ins: ins, topMin: topMin, topMax: topMax };
+}
+function initMiniSide() {
+  var v = Number(P("miniSide", -1));
+  return (v === 0 || v === 1) ? v : -1;
+}
+function initMiniRatio() {
+  var v = Number(P("miniY", -1));
+  if (!isFinite(v) || v < 0 || v > 100) return -1;
+  return clamp(v / 100, 0, 1);
+}
+function showMini(w) {
+  if (!w) return;
+  if (!w.mini) {
+    var v = null;
+    safe("miniBuild", function () {
+      v = C("UIView").alloc().initWithFrame_([0, 0, MINI, MINI]);
+      v.setBackgroundColor_(white(0.96));
+      v.setUserInteractionEnabled_(true);
+      v.setClipsToBounds_(false);
+      var ly = v.layer();
+      ly.setCornerRadius_(MINI / 2);
+      ly.setShadowColor_(rgba(0, 0, 0, 1).CGColor());
+      ly.setShadowOpacity_(0.30);
+      ly.setShadowRadius_(8);
+      ly.setShadowOffset_([0, 2]);
+      var ic = iconView(w.bundle, MINI_ICON);
+      if (ic) { setFrame(ic, [(MINI - MINI_ICON) / 2, (MINI - MINI_ICON) / 2, MINI_ICON, MINI_ICON]); v.addSubview_(ic); }
+      addGesture("UIPanGestureRecognizer", FW_PREFIX + "win.miniDrag", v);
+      addGesture("UITapGestureRecognizer", FW_PREFIX + "win.miniTap", v);
+      addGesture("UITapGestureRecognizer", FW_PREFIX + "win.miniDouble", v, function (g) {
+        if (typeof g.setNumberOfTapsRequired_ === "function") g.setNumberOfTapsRequired_(2);
+      });
+    });
+    if (!v) return;
+    w.mini = v;
+    holder.addSubview_(v);
+  }
+  setHidden(w.mini, false);
+  layoutMini(w);
+}
+function layoutMini(w) {
+  if (!w || !w.mini) return;
+  var b = miniBounds();
+  var side = w.miniSide === 0 ? 0 : 1;
+  var ratio = w.miniRatio;
+  if (ratio === undefined || ratio === null || ratio < 0) ratio = 0.5;
+  var x = side === 0 ? MINI_MARGIN : b.sc[2] - MINI - MINI_MARGIN;
+  var y = b.topMin + clamp(ratio, 0, 1) * (b.topMax - b.topMin);
+  w.miniPos = [x, y];
+  setFrame(w.mini, [x, y, MINI, MINI]);
+}
+function minimizeWindow(w, side) {
+  if (!w || w.releasing || w.mode === "mini") return;
+  closeNav(w);
+  hideDelZone();
+  w.savedFrame = w.frame.slice();
+  var sc = screenRect();
+  if (side !== 0 && side !== 1) {
+    if (w.miniSide === 0 || w.miniSide === 1) side = w.miniSide;
+    else side = (w.frame[0] + w.frame[2] / 2) < sc[2] / 2 ? 0 : 1;
+  }
+  w.miniSide = side;
+  if (w.miniRatio === undefined || w.miniRatio === null || w.miniRatio < 0) {
+    var b = miniBounds();
+    var cy = w.frame[1] + w.frame[3] / 2;
+    w.miniRatio = clamp((cy - b.topMin) / Math.max(1, b.topMax - b.topMin), 0, 1);
+  }
+  w.mode = "mini";
+  setHidden(w.group, true);
+  showMini(w);
+  saveMiniPos(w);
+  log("[FloatWin] minimized " + w.bundle + " -> side " + side);
+}
+function restoreWindow(w) {
+  if (!w || w.releasing || w.mode !== "mini") return;
+  w.miniTapSeq = (w.miniTapSeq || 0) + 1;
+  w.mode = "win";
+  if (w.mini) setHidden(w.mini, true);
+  setHidden(w.group, false);
+  layoutWindow(w, w.savedFrame || w.frame);
+  log("[FloatWin] restored " + w.bundle + " " + Math.round(w.frame[2]) + "x" + Math.round(w.frame[3]));
+}
+function saveMiniPos(w) {
+  safe("saveMini", function () {
+    setPref("miniY", Math.round(clamp(w.miniRatio, 0, 1) * 100));
+    setPref("miniSide", w.miniSide === 0 ? 0 : 1);
+  });
+}
+function miniDrag(g) {
+  var w = win;
+  if (!w || w.releasing || w.mode !== "mini" || !w.mini) return;
+  var st = gState(g);
+  if (st === 1) {
+    var pos = w.miniPos || [0, 0];
+    w.miniDrag = { pt: gPoint(g), x: pos[0], y: pos[1] };
+    return;
+  }
+  if (!w.miniDrag) return;
+  if (st === 4 || st === 5) { w.miniDrag = null; return; }
+  if (st === 2 || st === 3) {
+    var p = gPoint(g), b = miniBounds(w);
+    var nx = w.miniDrag.x + (p[0] - w.miniDrag.pt[0]);
+    var ny = w.miniDrag.y + (p[1] - w.miniDrag.pt[1]);
+    nx = clamp(nx, 0, b.sc[2] - MINI);
+    ny = clamp(ny, b.topMin, b.topMax);
+    w.miniPos = [nx, ny];
+    setFrame(w.mini, [nx, ny, MINI, MINI]);
+    if (st === 3) {
+      w.miniDrag = null;
+      w.miniSide = (nx + MINI / 2 < b.sc[2] / 2) ? 0 : 1;
+      w.miniRatio = clamp((ny - b.topMin) / Math.max(1, b.topMax - b.topMin), 0, 1);
+      layoutMini(w);
+      saveMiniPos(w);
+      log("[FloatWin] mini moved side " + w.miniSide);
+    }
+  }
+}
+function miniTap(g) {
+  var w = win;
+  if (!w || w.releasing || w.mode !== "mini" || gState(g) !== 3) return;
+  w.miniTapSeq = (w.miniTapSeq || 0) + 1;
+  var seq = w.miniTapSeq;
+  after(0.26, function () {
+    if (!w || w.releasing || w.mode !== "mini" || w.miniTapSeq !== seq) return;
+    restoreWindow(w);
+  });
+}
+function miniDouble(g) {
+  var w = win;
+  if (!w || w.releasing || w.mode !== "mini" || gState(g) !== 3) return;
+  w.miniTapSeq = (w.miniTapSeq || 0) + 1;
+  fullscreenWindow(w, "miniDouble");
+}
+// 进入全屏：释放小窗并让 App 全屏打开
+function fullscreenWindow(w, why) {
+  if (!w || w.releasing) return;
+  var b = w.bundle;
+  log("[FloatWin] fullscreen " + b + " (" + why + ")");
+  closeWindow(w, true);
+  var ok = safe("launchFull", function () {
+    C("UIApplication").sharedApplication().launchApplicationWithIdentifier_suspended_(b, false);
+    return true;
+  }, false);
+  if (!ok) showToast("无法全屏打开 " + appName(b));
+}
+
+// ---------- 拖动时的底部删除区提示 ----------
+function ensureDelZone() {
+  if (delZone || !holder) return delZone;
+  var sc = screenRect(), ins = safeInsets();
+  var w = 150, h = 40;
+  var v = null;
+  safe("delZoneBuild", function () {
+    v = C("UIView").alloc().initWithFrame_([(sc[2] - w) / 2, sc[3] - ins.bottom - h - 10, w, h]);
+    v.setBackgroundColor_(rgba(1, 0.24, 0.20, 0.94));
+    v.setUserInteractionEnabled_(false);
+    v.layer().setCornerRadius_(h / 2);
+    v.setClipsToBounds_(true);
+    var l = label([0, 0, w, h], "松手关闭小窗", 13, white(0.98), 1);
+    if (l) v.addSubview_(l);
+    v.setHidden_(true);
+    holder.addSubview_(v);
+  });
+  delZone = v;
+  return delZone;
+}
+function showDelZone(on) {
+  var v = ensureDelZone();
+  if (v) setHidden(v, !on);
+}
+function hideDelZone() {
+  if (delZone) setHidden(delZone, true);
+}
+
+// ---------- 创建 / 打开 / 关闭小窗 ----------
 function createWindow(bundle, scene) {
   if (!holder) return;
   if (win) closeWindow(win, false);
   var sz = sceneSize(scene);
-  var aspect = sz[1] / sz[0];
-  var sc = screenRect(), ins = safeInsets();
+  var ins = safeInsets();
+  var crop = clamp(ins.top || 0, 0, Math.floor(sz[1] * 0.2));
+  var aspect = Math.max(1, sz[1] - crop) / Math.max(1, sz[0]);
+  var sc = screenRect();
   var level = DEFAULT_LEVEL;
   var width = sc[2] * SIZE_LEVELS[level];
+  var totalH = width * aspect;
   var startX = 10, startY = ins.top + 8;
 
-  var group = plainView([0, 0, width, 100], null, 0);
+  var group = plainView([0, 0, width, totalH], null, 0);
   if (!group) return;
   group.setBackgroundColor_(clearColor());
   group.setUserInteractionEnabled_(true);
   safe("shadow", function () {
     var layer = group.layer();
     layer.setShadowColor_(rgba(0, 0, 0, 1).CGColor());
-    layer.setShadowOpacity_(0.32);
-    layer.setShadowRadius_(18);
+    layer.setShadowOpacity_(0.30);
+    layer.setShadowRadius_(20);
     layer.setShadowOffset_([0, 8]);
   });
 
-  // 内容区：底部圆角，裁掉超出部分
-  var clip = plainView([0, BAR_H, width, width * aspect], white(0.98), 0);
+  // 内容区：白色圆角卡片，App 画面铺满（顶部状态栏被裁掉）
+  var clip = plainView([0, 0, width, totalH], white(0.98), WIN_RADIUS);
   if (!clip) return;
   clip.setUserInteractionEnabled_(true);
   clip.setClipsToBounds_(true);
-  safe("clipCorner", function () {
-    var ly = clip.layer();
-    ly.setCornerRadius_(WIN_RADIUS);
-    if (ly.respondsToSelector_("setMaskedCorners:")) ly.setMaskedCorners_(12); // 只有下方两角
-    ly.setMasksToBounds_(true);
-  });
-  var box = plainView([0, 0, sz[0], sz[1]], clearColor(), 0);
+  var box = plainView([0, crop, sz[0], sz[1] - crop], clearColor(), 0);
   if (!box) return;
   box.setUserInteractionEnabled_(true);
   clip.addSubview_(box);
-
-  // 顶部横条：白色，上方圆角，下面与内容齐平
-  var bar = plainView([0, 0, width, BAR_H], white(0.97), 0);
-  if (!bar) return;
-  bar.setUserInteractionEnabled_(true);
-  bar.setClipsToBounds_(true);
-  safe("barCorner", function () {
-    var ly = bar.layer();
-    ly.setCornerRadius_(WIN_RADIUS);
-    if (ly.respondsToSelector_("setMaskedCorners:")) ly.setMaskedCorners_(3); // 只有上方两角
-    ly.setMasksToBounds_(true);
+  // 点窗口内容空白（不拦截触摸）：收起展开的三个按钮
+  addGesture("UITapGestureRecognizer", FW_PREFIX + "win.blank", clip, function (g) {
+    if (typeof g.setCancelsTouchesInView_ === "function") g.setCancelsTouchesInView_(false);
   });
 
-  // 三个点：放在顶部正中；点击开菜单，长按拖动
-  var dotsLabel = null;
-  var dots = plainView([(width - DOTS_W) / 2, (BAR_H - DOTS_H) / 2, DOTS_W, DOTS_H], rgba(0, 0, 0, 0.06), 13);
-  if (dots) {
-    dots.setUserInteractionEnabled_(true);
-    dotsLabel = label([0, 0, DOTS_W, DOTS_H], "•••", 17, rgba(0.10, 0.11, 0.14, 0.92), 1);
-    if (dotsLabel) dots.addSubview_(dotsLabel);
-    addGesture("UILongPressGestureRecognizer", FW_PREFIX + "win.dotDrag", dots, function (g) {
-      g.setMinimumPressDuration_(0.24);
-      g.setAllowableMovement_(18);
-    });
-    addGesture("UITapGestureRecognizer", FW_PREFIX + "win.dotTap", dots);
-    bar.addSubview_(dots);
-  }
+  // 左 / 右 / 下边沿热区：按住拖动等比缩放（tag 1 左 / 2 右 / 3 下）
+  var edgeL = plainView([0, 6, EDGE, Math.max(10, totalH - 12)], clearColor(), 0);
+  if (edgeL) { edgeL.setUserInteractionEnabled_(true); edgeL.setTag_(1); addGesture("UIPanGestureRecognizer", FW_PREFIX + "win.edge", edgeL); }
+  var edgeR = plainView([width - EDGE, 6, EDGE, Math.max(10, totalH - 12)], clearColor(), 0);
+  if (edgeR) { edgeR.setUserInteractionEnabled_(true); edgeR.setTag_(2); addGesture("UIPanGestureRecognizer", FW_PREFIX + "win.edge", edgeR); }
+  var edgeB = plainView([0, totalH - EDGE, width, EDGE], clearColor(), 0);
+  if (edgeB) { edgeB.setUserInteractionEnabled_(true); edgeB.setTag_(3); addGesture("UIPanGestureRecognizer", FW_PREFIX + "win.edge", edgeB); }
 
   // 左下角缩放把手：长按后往左下（外）拉变大，往右上（里）拉变小
   var grip = null;
   safe("gripBuild", function () {
-    grip = C("UIView").alloc().initWithFrame_([6, 0, GRIP_SIZE, GRIP_SIZE]);
+    grip = C("UIView").alloc().initWithFrame_([6, totalH - GRIP_SIZE - 6, GRIP_SIZE, GRIP_SIZE]);
     grip.setBackgroundColor_(white(0.95));
     grip.setUserInteractionEnabled_(true);
     grip.setClipsToBounds_(false);
@@ -934,17 +1196,57 @@ function createWindow(bundle, scene) {
     });
   });
 
+  // 顶部正中悬浮白色指示条：点按展开三个按钮，按住拖动移动小窗
+  var nav = null, navPill = null;
+  safe("navBuild", function () {
+    nav = C("UIView").alloc().initWithFrame_([(width - NAV_HIT_W) / 2, NAV_TOP, NAV_HIT_W, NAV_HIT_H]);
+    nav.setBackgroundColor_(clearColor());
+    nav.setUserInteractionEnabled_(true);
+    navPill = C("UIView").alloc().initWithFrame_([(NAV_HIT_W - NAV_PILL_W) / 2, (NAV_HIT_H - NAV_PILL_H) / 2, NAV_PILL_W, NAV_PILL_H]);
+    navPill.setBackgroundColor_(white(0.94));
+    navPill.setUserInteractionEnabled_(false);
+    var ply = navPill.layer();
+    ply.setCornerRadius_(NAV_PILL_H / 2);
+    ply.setShadowColor_(rgba(0, 0, 0, 1).CGColor());
+    ply.setShadowOpacity_(0.30);
+    ply.setShadowRadius_(2.5);
+    ply.setShadowOffset_([0, 0.5]);
+    nav.addSubview_(navPill);
+    addGesture("UITapGestureRecognizer", FW_PREFIX + "win.nav.tap", nav);
+    addGesture("UILongPressGestureRecognizer", FW_PREFIX + "win.nav.drag", nav, function (g) {
+      g.setMinimumPressDuration_(0.18);
+      g.setAllowableMovement_(12);
+    });
+  });
+
+  // 三个圆形按钮：全屏 / 最小化 / 关闭（默认隐藏，点指示条后出现）
+  var btnFull = navButton("arrow.up.left.and.arrow.down.right", "⤢", rgba(0.10, 0.11, 0.13, 0.92), white(0.95), "full");
+  var btnMin = navButton("minus", "–", rgba(0.10, 0.11, 0.13, 0.92), white(0.95), "min");
+  var btnClose = navButton("xmark", "×", white(1), rgba(1, 0.23, 0.19, 0.96), "close");
+  setHidden(btnFull, true);
+  setHidden(btnMin, true);
+  setHidden(btnClose, true);
+
   group.addSubview_(clip);
-  group.addSubview_(bar);
+  if (edgeL) group.addSubview_(edgeL);
+  if (edgeR) group.addSubview_(edgeR);
+  if (edgeB) group.addSubview_(edgeB);
   if (grip) group.addSubview_(grip);
+  if (nav) group.addSubview_(nav);
+  if (btnFull) group.addSubview_(btnFull);
+  if (btnMin) group.addSubview_(btnMin);
+  if (btnClose) group.addSubview_(btnClose);
 
   win = {
     bundle: bundle, scene: null, presenter: null, pview: null,
-    group: group, clip: clip, box: box, bar: bar,
-    dots: dots, dotsLabel: dotsLabel, grip: grip,
+    group: group, clip: clip, box: box,
+    edgeL: edgeL, edgeR: edgeR, edgeB: edgeB, grip: grip,
+    nav: nav, navPill: navPill, btnFull: btnFull, btnMin: btnMin, btnClose: btnClose,
     frame: [startX, startY, width, 0],
-    level: level, sceneSize: sz, aspect: aspect,
-    menu: null, menuDim: null,
+    level: level, sceneSize: sz, crop: crop, aspect: aspect,
+    mode: "win", navOpen: false,
+    mini: null, miniPos: [0, 0], miniSide: initMiniSide(), miniRatio: initMiniRatio(),
+    miniTapSeq: 0, miniDrag: null, savedFrame: null,
     forward: false, releasing: false, drag: null, resize: null,
     keyboardLock: null, lockTries: 0
   };
@@ -966,7 +1268,11 @@ function openWindow(bundle) {
   if (!active || !ensureHost() || !bundle) return;
   bundle = String(bundle);
   if (bundle === "com.apple.springboard" || bundle === "null") return;
-  if (win && !win.releasing && win.bundle === bundle) { showToast(appName(bundle) + " 已经在小窗中"); return; }
+  if (win && !win.releasing && win.bundle === bundle) {
+    if (win.mode === "mini") { restoreWindow(win); showToast(appName(bundle) + " 已恢复小窗"); }
+    else showToast(appName(bundle) + " 已经在小窗中");
+    return;
+  }
   var front = frontAppBundle();
   if (front && front === bundle) { showToast("请选择另一个 App（当前前台 App 不能放进小窗）"); return; }
   pendingOpen = null;
@@ -1001,7 +1307,11 @@ function teardownWindow(w, keepForeground) {
   w.releasing = true;
   if (win === w) win = null;
   unlockKeyboard(w);
-  if (w.menu) closeMenu(w);
+  closeNav(w);
+  hideDelZone();
+  if (w.mini) { removeView(w.mini); w.mini = null; }
+  w.miniTapSeq = (w.miniTapSeq || 0) + 1;
+  w.miniDrag = null;
   w.drag = null;
   w.resize = null;
   removeView(w.group);
@@ -1023,135 +1333,13 @@ function releaseHostedForFullscreen(bundle, why) {
   if (win && !win.releasing && win.bundle === bundle) releaseWindowToFullscreen(win, why);
 }
 
-// ---------- 三点菜单：关闭 / 放大 / 缩小 ----------
-function closeMenu(w) {
-  if (!w) return;
-  if (w.menu) { removeView(w.menu); w.menu = null; }
-  if (w.menuDim) { removeView(w.menuDim); w.menuDim = null; }
-}
-function openMenu(w) {
-  if (!w || w.releasing || w.menu) return;
-  var ww = w.frame[2], totalH = w.frame[3], contentH = totalH - BAR_H;
-  var mw = Math.min(ww - 12, 180), mh = 38;
-  var dim = plainView([0, BAR_H, ww, contentH], rgba(0, 0, 0, 0.22), 0);
-  if (dim) {
-    dim.setUserInteractionEnabled_(true);
-    safe("dimCorner", function () {
-      var ly = dim.layer();
-      ly.setCornerRadius_(WIN_RADIUS);
-      if (ly.respondsToSelector_("setMaskedCorners:")) ly.setMaskedCorners_(12);
-      ly.setMasksToBounds_(true);
-    });
-    addGesture("UITapGestureRecognizer", FW_PREFIX + "win.menu.blank", dim);
-    w.group.addSubview_(dim);
-    w.menuDim = dim;
-  }
-  var menu = plainView([6, BAR_H + 6, mw, mh], rgba(0.08, 0.09, 0.12, 0.96), 19);
-  if (!menu) { closeMenu(w); return; }
-  menu.setUserInteractionEnabled_(true);
-  var texts = ["关闭", "放大", "缩小"];
-  var acts = ["close", "big", "small"];
-  var bgs = [rgba(1, 0.31, 0.28, 0.92), rgba(1, 1, 1, 0.18), rgba(1, 1, 1, 0.18)];
-  var gap = 4, pad = 4;
-  var bw = (mw - pad * 2 - gap * 2) / 3, bh = mh - pad * 2;
-  for (var i = 0; i < 3; i++) {
-    (function (idx, act) {
-      var b = plainView([pad + idx * (bw + gap), pad, bw, bh], bgs[idx], bh / 2);
-      if (!b) return;
-      b.setUserInteractionEnabled_(true);
-      var l = label([0, 0, bw, bh], texts[idx], 12, white(0.97), 1);
-      if (l) b.addSubview_(l);
-      addGesture("UITapGestureRecognizer", FW_PREFIX + "win.menu." + act, b);
-      menu.addSubview_(b);
-    })(i, acts[i]);
-  }
-  w.group.addSubview_(menu);
-  w.menu = menu;
-  log("[FloatWin] menu opened");
-}
-function toggleMenu(w) {
-  if (!w || w.releasing || isLockScreen()) return;
-  if (w.menu) closeMenu(w);
-  else openMenu(w);
-}
-function stepSize(w, dir) {
-  if (!w || w.releasing) return;
-  var sc = screenRect();
-  var cur = w.frame[2];
-  var target = null, targetLv = w.level || 0;
-  for (var i = 0; i < SIZE_LEVELS.length; i++) {
-    var lw = Math.round(sc[2] * SIZE_LEVELS[i]);
-    if (dir > 0 && lw > cur + 1) { target = lw; targetLv = i; break; }
-    if (dir < 0 && lw < cur - 1) { target = lw; targetLv = i; }
-  }
-  if (target === null) {
-    showToast(dir > 0 ? "已经是最大了" : "已经是最小了");
-    return;
-  }
-  w.level = targetLv;
-  layoutWindow(w, [w.frame[0], w.frame[1], target, 0]);
-  log("[FloatWin] size level " + targetLv + " -> " + Math.round(w.frame[2]) + "x" + Math.round(w.frame[3]));
-}
-function menuAction(action) {
+// ---------- 拖动小窗：移动 / 底部删除区关闭 / 拖到侧边挂起 ----------
+function navDrag(g) {
   var w = win;
-  if (!w || w.releasing) return;
-  if (action === "blank") { closeMenu(w); return; }
-  if (action === "close") { closeMenu(w); closeWindow(w, false); return; }
-  if (action === "big") { closeMenu(w); stepSize(w, 1); return; }
-  if (action === "small") { closeMenu(w); stepSize(w, -1); return; }
-}
-
-// ---------- 小窗左下角：长按拖动缩放（往外拉变大 / 往里拉变小） ----------
-function applyResizeWidth(w, width, bottom) {
-  layoutWindow(w, [w.frame[0], 0, width, 0], true);          // 先得到新的总高
-  var th = w.frame[3];
-  layoutWindow(w, [w.frame[0], bottom - th, width, 0], true); // 左下角钉住：底部不动
-}
-function gripDrag(g) {
-  var w = win;
-  if (!w || w.releasing) return;
-  var st = gState(g);
-  var sc = screenRect();
-  var minW = Math.max(110, sc[2] * MIN_W_RATIO);
-  var maxW = Math.min(sc[2] - 12, sc[2] * MAX_W_RATIO);
-  if (st === 1) {
-    if (w.menu) closeMenu(w);
-    lastDragAt = Date.now();
-    w.resize = { pt: gPoint(g), w: w.frame[2], bottom: w.frame[1] + w.frame[3] };
-    log("[FloatWin] resize start w=" + Math.round(w.resize.w));
-    return;
-  }
-  if (!w.resize) return;
-  if (st === 4 || st === 5) { w.resize = null; return; }
-  if (st === 2 || st === 3) {
-    var p = gPoint(g);
-    var dx = p[0] - w.resize.pt[0], dy = p[1] - w.resize.pt[1];
-    var outward = (-dx) + dy * 0.45; // 往左下（外）为正 → 变大；往右上（里）为负 → 变小
-    var nw = clamp(w.resize.w + outward, minW, maxW);
-    applyResizeWidth(w, nw, w.resize.bottom);
-    if (st === 3) {
-      var bottom = w.resize.bottom;
-      w.resize = null;
-      // 把底边重新贴回原处（layoutWindow 会把 y 夹回屏幕内），并记住最接近的档位
-      layoutWindow(w, [w.frame[0], bottom - w.frame[3], w.frame[2], 0], true);
-      var best = 0, bd = 1e9;
-      for (var i = 0; i < SIZE_LEVELS.length; i++) {
-        var d = Math.abs(SIZE_LEVELS[i] * sc[2] - w.frame[2]);
-        if (d < bd) { bd = d; best = i; }
-      }
-      w.level = best;
-      log("[FloatWin] resized to " + Math.round(w.frame[2]) + "x" + Math.round(w.frame[3]));
-    }
-  }
-}
-
-// ---------- 长按三个点拖动 ----------
-function dotDrag(g) {
-  var w = win;
-  if (!w || w.releasing) return;
+  if (!w || w.releasing || w.mode !== "win") return;
   var st = gState(g);
   if (st === 1) {
-    if (w.menu) closeMenu(w);
+    if (w.navOpen) closeNav(w);
     lastDragAt = Date.now();
     w.drag = { loc: gPoint(g), frame: w.frame.slice() };
     log("[FloatWin] drag start");
@@ -1160,20 +1348,138 @@ function dotDrag(g) {
   if (!w.drag) return;
   if (st === 4) {
     w.drag = null;
+    hideDelZone();
     lastDragAt = Date.now();
     return;
   }
   if (st === 2 || st === 3) {
-    var p = gPoint(g);
-    var nx = w.drag.frame[0] + (p[0] - w.drag.loc[0]);
-    var ny = w.drag.frame[1] + (p[1] - w.drag.loc[1]);
-    layoutWindow(w, [nx, ny, w.drag.frame[2], 0]);
+    var p = gPoint(g), sc = screenRect();
+    var rawX = w.drag.frame[0] + (p[0] - w.drag.loc[0]);
+    var rawY = w.drag.frame[1] + (p[1] - w.drag.loc[1]);
+    var fw = w.drag.frame[2], fh = w.drag.frame[3];
+    var inDelete = (rawY + fh >= sc[3] - 10) && (rawY + fh / 2 > sc[3] - BOTTOM_ZONE);
+    showDelZone(inDelete);
     if (st === 3) {
+      var side = -1;
+      if (inDelete) {
+        w.drag = null;
+        hideDelZone();
+        lastDragAt = Date.now();
+        log("[FloatWin] dropped in delete zone");
+        closeWindow(w, false);
+        return;
+      }
+      if (Pbool("edgeHang", true)) {
+        var baseX = w.drag.frame[0];
+        if (rawX <= 6 && baseX > 8) side = 0;
+        else if (rawX + fw >= sc[2] - 6 && baseX + fw < sc[2] - 8) side = 1;
+      }
       w.drag = null;
+      hideDelZone();
       lastDragAt = Date.now();
+      if (side >= 0) {
+        log("[FloatWin] hung on side " + side);
+        minimizeWindow(w, side);
+        return;
+      }
       log("[FloatWin] moved to " + Math.round(w.frame[0]) + "," + Math.round(w.frame[1]));
+      return;
     }
+    layoutWindow(w, [rawX, rawY, fw, 0]);
   }
+}
+
+// ---------- 缩放：左下角把手 + 左/右/下边沿（拉过极限 → 迷你 / 全屏） ----------
+function resizeStart(w, kind, pt) {
+  if (w.navOpen) closeNav(w);
+  lastDragAt = Date.now();
+  w.resize = { kind: kind, pt: pt, frame: w.frame.slice(), raw: w.frame[2], over: "" };
+  log("[FloatWin] resize start (" + kind + ") w=" + Math.round(w.frame[2]));
+}
+function applyResizeWidth(w, width, bottom) {
+  layoutWindow(w, [w.frame[0], 0, width, 0], true);          // 先得到新的总高
+  var th = w.frame[3];
+  layoutWindow(w, [w.frame[0], bottom - th, width, 0], true); // 左下角钉住：底部不动
+}
+function resizeMove(w, p, st) {
+  var r = w.resize;
+  if (!r) return;
+  var fr = r.frame;
+  var dx = p[0] - r.pt[0], dy = p[1] - r.pt[1];
+  var lim = widthLimits();
+  var nw, raw;
+  if (r.kind === "grip") {
+    raw = fr[2] + ((-dx) + dy * 0.45); // 往左下（外）为正 → 变大；往右上（里）为负 → 变小
+    nw = clamp(raw, lim.min, lim.max);
+    applyResizeWidth(w, nw, fr[1] + fr[3]);
+  } else if (r.kind === "right") {
+    raw = fr[2] + dx;
+    nw = clamp(raw, lim.min, lim.max);
+    layoutWindow(w, [fr[0], fr[1], nw, 0], true);
+  } else if (r.kind === "left") {
+    raw = fr[2] - dx;
+    nw = clamp(raw, lim.min, lim.max);
+    layoutWindow(w, [fr[0] + (fr[2] - nw), fr[1], nw, 0], true);
+  } else { // bottom：往下拉（dy>0）变大，顶部不动
+    raw = fr[2] + dy * (fr[2] / Math.max(1, contentHeightFor(w, fr[2])));
+    nw = clamp(raw, lim.min, lim.max);
+    layoutWindow(w, [fr[0], fr[1], nw, 0], true);
+  }
+  r.raw = raw;
+  var over = "";
+  if (raw <= lim.min - OVER_PULL) over = "mini";
+  else if (raw >= lim.max + OVER_PULL) over = "full";
+  r.over = over;
+  if (st === 3) resizeEnd(w);
+}
+function resizeEnd(w) {
+  var r = w.resize;
+  if (!r) return;
+  var over = r.over;
+  w.resize = null;
+  lastDragAt = Date.now();
+  if (over === "mini") {
+    layoutWindow(w, [r.frame[0], r.frame[1], r.frame[2], 0], true); // 先还原挂起前的大小，迷你恢复时不变形
+    log("[FloatWin] resize past min -> mini");
+    minimizeWindow(w);
+    return;
+  }
+  if (over === "full") {
+    log("[FloatWin] resize past max -> fullscreen");
+    fullscreenWindow(w, "resize");
+    return;
+  }
+  var sc = screenRect();
+  var best = 0, bd = 1e9;
+  for (var i = 0; i < SIZE_LEVELS.length; i++) {
+    var d = Math.abs(SIZE_LEVELS[i] * sc[2] - w.frame[2]);
+    if (d < bd) { bd = d; best = i; }
+  }
+  w.level = best;
+  log("[FloatWin] resized to " + Math.round(w.frame[2]) + "x" + Math.round(w.frame[3]) + " (" + r.kind + ")");
+}
+function gripDrag(g) {
+  var w = win;
+  if (!w || w.releasing || w.mode !== "win") return;
+  var st = gState(g);
+  if (st === 1) { resizeStart(w, "grip", gPoint(g)); return; }
+  if (st === 2 || st === 3) { if (w.resize) resizeMove(w, gPoint(g), st); return; }
+  if (st === 4 || st === 5) { w.resize = null; }
+}
+function edgeDrag(g) {
+  var w = win;
+  if (!w || w.releasing || w.mode !== "win") return;
+  var st = gState(g);
+  if (st === 1) {
+    var v = safe("edgeView", function () { return g.view(); }, null);
+    var tag = Number(safe("edgeTag", function () { return v ? v.tag() : 0; }, 0));
+    var kind = tag === 1 ? "left" : (tag === 2 ? "right" : (tag === 3 ? "bottom" : null));
+    if (!kind) return;
+    resizeStart(w, kind, gPoint(g));
+    return;
+  }
+  if (st === 2 || st === 3) { if (w.resize) resizeMove(w, gPoint(g), st); return; }
+  if (st === 4 || st === 5) { w.resize = null; }
 }
 
 // ---------- 键盘焦点（在小窗里打字） ----------
@@ -1278,7 +1584,7 @@ function maintainWindow() {
   var sz = sceneSize(w.scene);
   if (Math.abs(sz[0] - w.sceneSize[0]) > 0.5 || Math.abs(sz[1] - w.sceneSize[1]) > 0.5) {
     w.sceneSize = sz;
-    w.aspect = sz[1] / sz[0];
+    w.aspect = Math.max(1, sz[1] - w.crop) / Math.max(1, sz[0]);
     if (w.pview) setFrame(w.pview, [0, 0, sz[0], sz[1]]);
     layoutWindow(w, w.frame);
     log("[FloatWin] scene size " + Math.round(sz[0]) + "x" + Math.round(sz[1]));
@@ -1300,6 +1606,7 @@ function disableAll() {
   pendingOpen = null;
   if (picker) closePicker();
   if (win) closeWindow(win, false);
+  hideDelZone();
   if (handleView) { removeView(handleView); handleView = null; }
   log("[FloatWin] disabled");
 }
@@ -1333,14 +1640,18 @@ every(0.5, function () {
     safe("hostResize", function () { holder.setFrame_([0, 0, sc[2], sc[3]]); });
     layoutHandle();
     if (picker) closePicker();
-    if (win) layoutWindow(win, win.frame);
+    if (win) { layoutWindow(win, win.frame); layoutMini(win); }
   }
   var locked = isLockScreen();
   if (handleView) setHidden(handleView, locked);
-  if (win) setHidden(win.group, locked);
+  if (win) {
+    setHidden(win.group, locked || win.mode === "mini");
+    if (win.mini) setHidden(win.mini, locked || win.mode !== "mini");
+  }
   if (locked) {
     if (picker) closePicker();
-    if (win && win.menu) closeMenu(win);
+    if (win && win.navOpen) closeNav(win);
+    hideDelZone();
     return;
   }
   maintainWindow();
