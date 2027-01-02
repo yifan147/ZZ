@@ -1,13 +1,15 @@
-// FloatWin 3.0.4 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
+// FloatWin 3.0.5 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
 //
 // 原理：在 SpringBoard 里建一个触控穿透的宿主窗口（SBFTouchPassThroughWindow，windowLevel 2001），
-// 窗口里放一个 stage（方向层）：竖屏时就是普通全屏视图；横屏时把 stage 旋转 ±90°（方向表与
-// SpringBoard 的 SBFTransformFromOrientationToOrientation 一致：3 → +90°、4 → -90°），
-// 所有悬浮界面（小白条、小窗、迷你小窗、选择面板、删除区、提示）都在 stage 的「逻辑屏幕坐标」里排版，
-// 所以横竖屏切换时只要换一下逻辑尺寸并重排，整套界面就跟着手机方向走。
-// 方向判定（3.0.4）：设备物理方向、当前界面方向、前台 App 自身场景方向三路合并——
-//   物理横屏（3/4）直接跟随手机；设备读数竖屏但前台 App 场景/系统界面已是横屏（横屏游戏、强制横屏 App）也跟随横屏；
-//   平放/未知（0/5）保持当前方向；每次变化把三路读数打进日志（orientation sources: ...）便于排查。
+// 窗口里放一个 stage（方向层），所有悬浮界面（小白条、小窗、迷你小窗、选择面板、删除区、提示）都在 stage 的
+// 「逻辑屏幕坐标」里排版。iOS 26/27 的 SpringBoard 窗口场景会随界面方向整体旋转（横屏时窗口坐标系本身就是
+// 844×390、对用户是正的），此时 stage 不需要任何旋转（3.0.4 的「横屏整层侧着 90°」就是把已经横过来的坐标系
+// 又用 90° 屏幕尺寸当逻辑尺寸、还把 stage 转了一次）。只有窗口坐标系仍是竖屏（前台 App 锁竖屏、手机物理横屏）
+// 时，才把 stage 旋转 ±90°（方向表与 SBFTransformFromOrientationToOrientation 一致：3 → +90°、4 → -90°）
+// 来跟随手机。横竖屏切换时换逻辑尺寸并重排，整套界面跟着方向走。
+// 方向判定（3.0.5）：系统界面方向（activeInterfaceOrientation）> 前台 App 自身场景方向 > 设备物理方向（3/4）——
+//   系统/前台 App 是横屏就跟随横屏；系统仍是竖屏但手机物理横过来（竖屏锁定的 App）也跟随手机横过来；
+//   平放/未知（0/5）保持当前方向；每次变化把各读数打进日志（orientation sources: ...）便于排查。
 // 触摸穿透：stage 是全屏普通视图，会吞掉落在空白处的触摸（屏幕就点不动了）；
 // 所以 hook 宿主窗口（SBFTouchPassThroughWindow）的 hitTest：命中的是 stage 自身时返回 nil，触摸穿透到下面。
 // 注意：jinsb 关闭开关时会让所有 hook 直接放行（hitTest 不再穿透），所以关闭 / 禁用时必须把宿主窗口隐藏。
@@ -22,11 +24,12 @@
 //   启动
 //     · 屏幕侧边「小白条」：上下拖动移动位置（记住）；直接往屏幕里侧滑 → 应用面板跟着手指出现，
 //       滑到某个图标上松手 → 直接打开该 App 的小窗（松在空白处 = 取消）
-//     · 单击小白条 → 打开选择面板：3.0.4 起是**完全透明、靠边排列的紧凑 3 列小面板**（贴在小白条那一侧），
+//     · 单击小白条 → 打开选择面板：3.0.5 起是**贴在屏幕角落的小巧列表**（半透明深色圆角背景，一行一个应用、小图标），
 //       **先显示「最近使用」**（自动记住最近打开的 8 个 App，持久化到插件偏好），下面是「全部应用」，可上下滑动
 //   小窗
 //     · 内容铺满圆角白底窗口（无标题栏），窗口四周有一圈白色细边；顶部正中白色小指示条 + 三个小点
 //     · 顶部正中三个小点（指示条）：按住拖动移动窗口；点按展开「关闭 / 放大 / 缩小」
+//       （3.0.5 起菜单展开后点窗口内外任意非按钮处即收起，不必非得选一个）
 //     · 拖到屏幕左/右边缘松手 → 侧边挂起成迷你小窗
 //     · 拖到屏幕底部删除区（出现红色「松手关闭小窗」）松手 → 关闭
 //     · 按住并拖动左 / 右 / 下边沿 → 等比缩放（右：左上固定；左：右上固定；下：顶部固定）
@@ -41,7 +44,7 @@
 //
 // 脚本运行在 SpringBoard，重启 / respring 后失效，需要重新打开 jinsb 注入。
 
-var FW_VERSION = "3.0.4";
+var FW_VERSION = "3.0.5";
 var FW_ID = "com.jinsb.floatwin";
 var FW_PREFIX = "fw.";
 var GT_CLASS = "SBCaptureHardwareButton";
@@ -77,6 +80,7 @@ var handleView = null;
 var handleDrag = null;
 var handleYRatio = -1;
 var picker = null;
+var navBlank = null;       // 三个按钮展开时铺满屏幕的透明点击层：点任意空白处收起菜单（不必非得选一个）
 var win = null;
 var gestureTargetObj = null;
 var iconCache = {};
@@ -184,13 +188,32 @@ function addShadow(v, opacity, radius, oy) {
 }
 
 // ---------- 物理屏幕 / 方向 / 安全区 ----------
+// 屏幕尺寸：以「宿主窗口所在窗口场景」的屏幕为准，跟着界面方向走（横屏时就是 844×390）。
+// 3.0.4 之前把它当成物理竖屏尺寸再交换宽高，遇到 iOS 26/27 已经横过来的窗口坐标系就换成了 390×844，
+// 逻辑尺寸变回竖屏、stage 还被旋转 90° → 横屏后整套界面侧躺 90°。
 function physScreen() {
-  var r = safe("screen", function () {
-    var b = C("UIScreen").mainScreen().bounds();
-    if (b && Number(b[2]) > 0 && Number(b[3]) > 0) return [0, 0, Number(b[2]), Number(b[3])];
+  var b = safe("screenScene", function () {
+    var sc = hostScene();
+    if (!sc || !sc.respondsToSelector_("screen")) return null;
+    var sn = sc.screen();
+    if (!sn) return null;
+    var bb = sn.bounds();
+    if (bb && Number(bb[2]) > 0 && Number(bb[3]) > 0) return [0, 0, Number(bb[2]), Number(bb[3])];
     return null;
   }, null);
-  return r || [0, 0, 390, 844];
+  if (b) return b;
+  b = safe("screenMain", function () {
+    var bb = C("UIScreen").mainScreen().bounds();
+    if (bb && Number(bb[2]) > 0 && Number(bb[3]) > 0) return [0, 0, Number(bb[2]), Number(bb[3])];
+    return null;
+  }, null);
+  if (b) return b;
+  b = safe("hostFrame", function () {
+    var f = host.frame();
+    if (f && Number(f[2]) > 0 && Number(f[3]) > 0) return [0, 0, Number(f[2]), Number(f[3])];
+    return null;
+  }, null);
+  return b || [0, 0, 390, 844];
 }
 function baseInsets() {
   var t = 47, l = 0, b = 34, r = 0;
@@ -218,13 +241,27 @@ function targetIface() {
   if (!Pbool("rotate", true)) return 1;
   return readOrientation();
 }
+function angleOfIface(o) { return o === 3 ? 90 : o === 4 ? -90 : 0; }
+// iface 想要的界面方向 → 逻辑尺寸 + stage 旋转角：
+//   · 窗口场景坐标系已经跟着界面方向转好（横屏时 844×390、对用户是正的）→ rot = 0，逻辑尺寸 = 屏幕尺寸；
+//   · 窗口场景坐标系还是竖屏（锁竖屏的 App 在前面，但手机物理横过来了）→ 逻辑尺寸取横屏 844×390，
+//     stage 相对场景坐标系旋转 ±90°（3 → +90°、4 → -90°，同 SBFTransformFromOrientationToOrientation）。
 function infoFor(iface) {
   var ps = physScreen();
-  var land = (iface === 3 || iface === 4);
-  if (!land) return { iface: (iface === 2 ? 2 : 1), land: false, w: ps[2], h: ps[3], rot: 0 };
-  // 方向角与 SpringBoard 的 SBFTransformFromOrientationToOrientation 表一致：3 → +90°、4 → -90°。
-  // （3.0.2 之前这里写反了：横屏时整套界面上下颠倒，小白条正好落到屏幕顶部刘海区里看不见。）
-  return { iface: iface, land: true, w: ps[3], h: ps[2], rot: (iface === 3 ? 90 : -90) };
+  var coordLand = ps[2] > ps[3];
+  var wantLand = (iface === 3 || iface === 4);
+  var shortS = Math.min(ps[2], ps[3]), longS = Math.max(ps[2], ps[3]);
+  var w = wantLand ? longS : shortS;
+  var h = wantLand ? shortS : longS;
+  var rot = 0;
+  if (wantLand !== coordLand) {
+    var ui = uiInterfaceOrientation();
+    var coordIface = coordLand ? ((ui === 3 || ui === 4) ? ui : 3) : 1;
+    var diff = angleOfIface(wantLand ? iface : 1) - angleOfIface(coordIface);
+    if (diff === 180 || diff === -180) diff = 0;   // 不应该出现：别把整套界面倒过来
+    rot = diff;
+  }
+  return { iface: (iface === 2 ? 2 : iface), land: wantLand, w: w, h: h, rot: rot };
 }
 // 顺时针为 +90（UIKit 的 y 轴朝下）。3 = 手机顶边在物理左侧（Home 条在右）→ 内容顺时针 +90°。
 function rotationTransform(deg) {
@@ -257,12 +294,11 @@ function frontSceneOrientation() {
   if (o === 2) o = 1;
   return o;
 }
-// 方向来源按优先级合并：
-//   1. 设备物理方向是横屏（3/4）→ 直接跟随手机（不管前台 App 是否锁竖屏，用户要的就是手机横过来就转）；
-//   2. 系统当前界面方向 / 前台 App 场景方向是横屏（3/4）→ 跟随屏幕里实际显示的横屏画面
-//      （横屏游戏、强制横屏 App 即使在竖屏锁定 / 设备方向读数不可靠时也能跟上）；
-//   3. 设备竖屏（1）→ 竖屏；
-//   4. 平放 / 未知（0、5）→ 只要收到过有效方向就保持当前方向（不来回翻），否则退回界面方向 / 前台场景方向。
+// 方向来源按优先级合并（3.0.5）：
+//   1. 系统界面方向（activeInterfaceOrientation）是横屏（3/4）→ 跟随系统/前台横屏画面（最准，窗口坐标系就是这个方向）；
+//   2. 前台 App 自身场景方向是横屏（3/4）→ 跟随横屏画面（横屏游戏、强制横屏 App）；
+//   3. 设备物理方向是横屏（3/4）→ 系统还停在竖屏（前台 App 锁竖屏 / 桌面不旋转）时也跟随手机横过来；
+//   4. 设备竖屏（1）→ 竖屏；平放 / 未知（0、5）→ 收到过有效方向就保持当前方向（不来回翻）。
 function readOrientation() {
   var devRaw = 0, got = false;
   safe("readUIDev", function () {
@@ -273,10 +309,11 @@ function readOrientation() {
   var ui = uiInterfaceOrientation();
   var fr = frontSceneOrientation();
   var pick = 0;
-  if (dev === 3 || dev === 4) { sawDevOrient = true; pick = dev; }
-  else if (ui === 3 || ui === 4) pick = ui;
+  if (dev >= 1 && dev <= 4) sawDevOrient = true;
+  if (ui === 3 || ui === 4) pick = ui;
   else if (fr === 3 || fr === 4) pick = fr;
-  else if (dev === 1) { sawDevOrient = true; pick = 1; }
+  else if (dev === 3 || dev === 4) pick = dev;
+  else if (dev === 1) pick = 1;
   else if (got && sawDevOrient) pick = orientation.iface || 1;
   else if (ui) pick = ui;
   else if (fr) pick = fr;
@@ -417,8 +454,11 @@ function checkOrientation() {
   normalizeHost();
   ensureStageAttached();
   var iface = targetIface();
-  if (iface === orientation.iface) return false;
-  orientation = infoFor(iface);
+  var next = infoFor(iface);
+  // 不只是 iface 变了要重排：窗口坐标系从竖屏变成横屏（或反过来）时，同理也要换 rot / 逻辑尺寸
+  if (next.iface === orientation.iface && next.rot === orientation.rot &&
+      next.w === orientation.w && next.h === orientation.h) return false;
+  orientation = next;
   if (toastView) { removeView(toastView); toastView = null; }
   if (delZone) { removeView(delZone); delZone = null; }
   delHot = false;
@@ -551,6 +591,10 @@ function dispatchGesture(name, g) {
     return;
   }
   if (name === FW_PREFIX + "win.blank") {
+    if (gState(g) === 3 && win && win.navOpen) closeNav(win);
+    return;
+  }
+  if (name === FW_PREFIX + "win.nav.outside") {
     if (gState(g) === 3 && win && win.navOpen) closeNav(win);
     return;
   }
@@ -806,10 +850,11 @@ function handleDragGesture(g) {
 }
 
 // ---------- 选择 App 面板 ----------
-// 透明、靠边、紧凑的 3 列图标面板（3.0.4）：
-//   · 整体背景完全透明（不压暗、不挡桌面），面板贴在小白条所在一侧屏幕边缘；
-//   · 先显示「最近使用」（记住最近打开过的 App，最多 8 个），再显示「全部应用」（不含已列在最近里的）；
-//   · 可上下滑动；从侧边小白条直接侧滑出来的交互模式下，手指滑到图标上松手即打开。
+// 3.0.5：贴在屏幕角落的小巧列表（不再是 3 列大图标网格）：
+//   · 面板有半透明深色背景（圆角 + 细边框），压在聊天/键盘上也能看清；
+//   · 一行一个应用（小图标 24pt + 名称），面板宽 152pt（横屏 168pt），贴在小白色条那一侧的屏幕角落（上角，距边 8pt）；
+//   · 先显示「最近使用」（最多 8 个，记住最近打开过的 App），再显示「全部应用」（不含已列在最近里的）；
+//   · 可上下滑动；从侧边小白条直接侧滑出来的交互模式下，手指滑到哪一行松手就打开哪个 App。
 function recentIds() {
   var raw = "";
   safe("recentRead", function () { raw = String(P("recent", "") || ""); });
@@ -843,15 +888,16 @@ function pickerApps() {
   for (var k = 0; k < all.length; k++) if (!used[all[k].id]) others.push(all[k]);
   return { recent: recent, others: others };
 }
-// opts.interactive = true：从侧边小白条直接滑出来的「拖到图标上松手即打开」模式（面板不滚动，由手指拖动定位）
+// opts.interactive = true：从侧边小白条直接滑出来的「滑到哪行松手就打开」模式（面板不滚动，由手指拖动定位）
 function openPicker(opts) {
   if (!active || !ensureHost() || !stage) return;
   if (picker) return;
+  if (win && win.navOpen) closeNav(win);
   var interactive = !!(opts && opts.interactive);
   var ls = logicalSize(), ins = insets();
   var overlay = C("UIView").alloc().initWithFrame_([0, 0, ls[0], ls[1]]);
   if (!overlay) return;
-  overlay.setBackgroundColor_(clearColor());   // 透明：不压暗、不挡桌面
+  overlay.setBackgroundColor_(clearColor());   // 遮罩透明：不压暗、不挡桌面
   overlay.setUserInteractionEnabled_(true);
   // 空白点击层在面板下面：点面板外的空白会命中它并关闭面板
   var dismiss = C("UIView").alloc().initWithFrame_([0, 0, ls[0], ls[1]]);
@@ -862,40 +908,50 @@ function openPicker(opts) {
     overlay.addSubview_(dismiss);
   }
 
-  // 紧凑面板：贴在小白条所在一侧（侧边排列），3 列
-  var panelW = Math.min(orientation.land ? 236 : 244, ls[0] - 12);
+  // 小巧的角落列表：一行一个应用
+  var panelW = Math.min(orientation.land ? 168 : 152, ls[0] - 24);
   var sideLeft = Pbool("handleLeft", false);
-  var panelX = sideLeft ? 4 : (ls[0] - panelW - 4);
-  var titleH = 34;
-  var usableH = ls[1] - ins.top - ins.bottom - 8;
-  var padX = 8, cellH = 82;
-  var cols = 3;
-  var cellW = (panelW - padX * 2) / cols;
+  var panelX = sideLeft ? (ins.left + 8) : (ls[0] - ins.right - 8 - panelW);
+  var titleH = 28;
+  var padX = 8, rowH = 36, headerH = 20, iconS = 24;
+  var cellW = panelW - padX * 2;
   var apps = pickerApps();
-  var total = 2;
-  if (apps.recent.length) total += 22 + Math.ceil(apps.recent.length / cols) * cellH + 4;
-  total += 22 + Math.ceil(Math.max(1, apps.others.length) / cols) * cellH;
-  var maxScrollH = Math.max(120, usableH - titleH);
-  var scrollH = Math.min(maxScrollH, total + 6);
+  var usableH = ls[1] - ins.top - ins.bottom - 16;
+  var total = 4;
+  if (apps.recent.length) total += headerH + apps.recent.length * rowH + 2;
+  total += headerH + Math.max(1, apps.others.length) * rowH;
+  total += 4;
+  var maxScrollH = Math.max(120, Math.min(usableH - titleH, Math.round(usableH * 0.62)));
+  var scrollH = Math.min(maxScrollH, Math.max(44, total));
   var panelH = titleH + scrollH;
-  var anchor = handleView ? (handleTop() - 20) : (ins.top + 40);
-  var panelY = clamp(anchor, ins.top + 4, Math.max(ins.top + 4, ls[1] - ins.bottom - panelH - 4));
+  // 单击打开：贴屏幕角落（上角）；从小白条直接侧滑出来：纵向贴着小白条当前位置，手指滑过去就能直接选
+  var maxPanelY = Math.max(ins.top + 8, ls[1] - ins.bottom - 8 - panelH);
+  var panelY = interactive
+    ? clamp(handleTop() + HANDLE_H / 2 - panelH / 2, ins.top + 8, maxPanelY)
+    : (ins.top + 8);
 
   var panel = C("UIView").alloc().initWithFrame_([panelX, panelY, panelW, panelH]);
-  panel.setBackgroundColor_(clearColor());     // 面板本身也透明
   panel.setUserInteractionEnabled_(true);
+  safe("pickPanelBg", function () {
+    panel.setBackgroundColor_(rgba(0.09, 0.10, 0.13, 0.80));
+    var ly = panel.layer();
+    ly.setCornerRadius_(16);
+    ly.setBorderWidth_(0.5);
+    ly.setBorderColor_(rgba(1, 1, 1, 0.18).CGColor());
+    panel.setClipsToBounds_(true);
+  });
   overlay.addSubview_(panel);
 
-  var title = label([10, 4, panelW - 44, 24], "小窗应用", 13.5, white(0.96), 0);
+  var title = label([12, 2, panelW - 44, 24], "小窗应用", 12.5, white(0.92), 0);
   if (title) panel.addSubview_(title);
 
-  var close = roundButton(panelW - 32, 3, 26, "×", 16);
+  var close = roundButton(panelW - 28, 3, 22, "×", 13);
   if (close) {
     addGesture("UITapGestureRecognizer", FW_PREFIX + "pick.close", close);
     panel.addSubview_(close);
   }
 
-  // 应用列表：UIScrollView 纵向滚动（章节标题 + 图标格子）
+  // 应用列表：UIScrollView 纵向滚动（章节标题 + 单列行）
   var scroll = safe("pickScroll", function () {
     var s = C("UIScrollView").alloc().initWithFrame_([0, titleH, panelW, scrollH]);
     if (!s) return null;
@@ -910,7 +966,6 @@ function openPicker(opts) {
     return s;
   }, null);
   if (!scroll) {
-    // 万一没有 UIScrollView：退回不滚动的网格（只显示第一屏）
     scroll = safe("pickPlain", function () {
       var s = C("UIView").alloc().initWithFrame_([0, titleH, panelW, scrollH]);
       if (!s) return null;
@@ -928,8 +983,8 @@ function openPicker(opts) {
     list: apps.recent.concat(apps.others), recent: apps.recent.slice(), others: apps.others.slice(),
     cardW: panelW, cardH: panelH, cardX: panelX, cardY: panelY,
     titleH: titleH, gridTop: 0, gridH: scrollH,
-    padX: padX, cellW: cellW, cellH: cellH,
-    cols: cols, cells: [], cellFrames: [], contentH: total + 6,
+    padX: padX, cellW: cellW, cellH: rowH, headerH: headerH, iconS: iconS,
+    cols: 1, cells: [], cellFrames: [], contentH: total,
     interactive: interactive, offY: 0,
     hlIdx: -1, hlCell: null, hlApp: null
   };
@@ -943,7 +998,7 @@ function openPicker(opts) {
   }
   log("[FloatWin] picker opened (" + picker.list.length + " apps, " + picker.recent.length + " recent" + (interactive ? ", drag select" : "") + ")");
 }
-// 拖动选择模式：高亮手指所在的图标
+// 拖动选择模式：高亮手指所在的那一行
 function setPickerHighlight(idx) {
   var pk = picker;
   if (!pk) return;
@@ -959,20 +1014,20 @@ function setPickerHighlight(idx) {
   pk.hlApp = (idx >= 0 && idx < pk.list.length) ? pk.list[idx] : null;
   if (pk.hlCell) {
     safe("pickHlOn", function () {
-      pk.hlCell.setBackgroundColor_(rgba(1, 1, 1, 0.20));
-      pk.hlCell.layer().setCornerRadius_(16);
+      pk.hlCell.setBackgroundColor_(rgba(1, 1, 1, 0.22));
+      pk.hlCell.layer().setCornerRadius_(10);
     });
   }
 }
-// 拖动选择模式：手指移动时更新高亮（靠近网格上下边缘自动滚动）
+// 拖动选择模式：手指移动时更新高亮（靠近列表上下边缘自动滚动）
 function pickerDragMove(p) {
   var pk = picker;
   if (!pk || !pk.interactive || !p) return;
   var top = pk.cardY + pk.titleH, bottom = top + pk.gridH;
   var maxOff = Math.max(0, pk.contentH - pk.gridH);
   var off = pk.offY || 0, no = off;
-  if (p[1] < top + 34 && off > 0) no = Math.max(0, off - 16);
-  else if (p[1] > bottom - 34 && off < maxOff) no = Math.min(maxOff, off + 16);
+  if (p[1] < top + 30 && off > 0) no = Math.max(0, off - 14);
+  else if (p[1] > bottom - 30 && off < maxOff) no = Math.min(maxOff, off + 14);
   if (no !== off) {
     pk.offY = no;
     safe("pickOff", function () {
@@ -980,7 +1035,7 @@ function pickerDragMove(p) {
     });
   }
   var hit = -1;
-  if (p[1] >= top && p[1] <= bottom) {
+  if (p[0] >= pk.cardX && p[0] <= pk.cardX + pk.cardW && p[1] >= top && p[1] <= bottom) {
     for (var i = 0; i < pk.cellFrames.length; i++) {
       var f = pk.cellFrames[i];
       if (!f) continue;
@@ -994,7 +1049,7 @@ function roundButton(x, y, size, text, fontSize) {
   var v = null;
   safe("makeButton", function () {
     v = C("UIView").alloc().initWithFrame_([x, y, size, size]);
-    v.setBackgroundColor_(rgba(1, 1, 1, 0.14));
+    v.setBackgroundColor_(rgba(1, 1, 1, 0.16));
     v.setUserInteractionEnabled_(true);
     v.layer().setCornerRadius_(size / 2);
     v.setClipsToBounds_(true);
@@ -1015,53 +1070,48 @@ function fillPickerGrid() {
   pk.cells = [];
   pk.cellFrames = [];
   pk.hlIdx = -1; pk.hlCell = null; pk.hlApp = null;
-  var padX = pk.padX, cellW = pk.cellW, cellH = pk.cellH, cols = pk.cols;
-  var y = 2;
+  var padX = pk.padX, cellW = pk.cellW, rowH = pk.cellH, headerH = pk.headerH, iconS = pk.iconS;
+  var y = 4;
 
   function addHeader(text) {
     safe("pickHeader", function () {
-      var l = label([padX + 2, y + 2, pk.cardW - padX * 2 - 4, 18], text, 11.5, white(0.66), 0);
+      var l = label([padX + 2, y + 2, pk.cardW - padX * 2 - 4, headerH - 2], text, 10.5, white(0.60), 0);
       if (l) pk.scroll.addSubview_(l);
     });
-    y += 22;
+    y += headerH;
   }
   function addApps(arr, baseIdx) {
-    var n = arr.length;
-    for (var r = 0; r * cols < n; r++) {
-      var count = Math.min(cols, n - r * cols);
-      var off = Math.floor((cols - count) / 2);
-      for (var k = 0; k < count; k++) {
-        (function (idx, appObj, col) {
-          var cell = null;
-          var fx = padX + col * cellW, fy = y;
-          pk.cellFrames.push([fx, fy, cellW, cellH]);
-          safe("pickCell", function () {
-            cell = C("UIView").alloc().initWithFrame_([fx, fy, cellW, cellH]);
-            cell.setBackgroundColor_(clearColor());
-            cell.setUserInteractionEnabled_(true);
-            cell.setTag_(idx);
-            var iconS = Math.max(40, Math.min(52, Math.round(cellW * 0.58)));
-            var ic = iconView(appObj.id, iconS);
-            if (ic) { setFrame(ic, [(cellW - iconS) / 2, 8, iconS, iconS]); cell.addSubview_(ic); }
-            var nm = label([1, 8 + iconS + 4, cellW - 2, 16], appObj.name, 11, white(0.96), 1);
-            if (nm) cell.addSubview_(nm);
-            addGesture("UITapGestureRecognizer", FW_PREFIX + "pick.item", cell);
-            pk.scroll.addSubview_(cell);
-          });
-          pk.cells.push(cell);
-        })(baseIdx + r * cols + k, arr[r * cols + k], off + k);
-      }
-      y += cellH;
+    for (var r = 0; r < arr.length; r++) {
+      (function (idx, appObj) {
+        var cell = null;
+        var fx = padX, fy = y;
+        pk.cellFrames.push([fx, fy, cellW, rowH]);
+        safe("pickCell", function () {
+          cell = C("UIView").alloc().initWithFrame_([fx, fy, cellW, rowH]);
+          cell.setBackgroundColor_(clearColor());
+          cell.setUserInteractionEnabled_(true);
+          cell.setTag_(idx);
+          var ic = iconView(appObj.id, iconS);
+          if (ic) { setFrame(ic, [6, (rowH - iconS) / 2, iconS, iconS]); cell.addSubview_(ic); }
+          var nm = label([10 + iconS, 0, cellW - iconS - 14, rowH], appObj.name, 12, white(0.96), 0);
+          if (nm) cell.addSubview_(nm);
+          addGesture("UITapGestureRecognizer", FW_PREFIX + "pick.item", cell);
+          pk.scroll.addSubview_(cell);
+        });
+        pk.cells.push(cell);
+      })(baseIdx + r, arr[r]);
+      y += rowH;
     }
   }
   if (pk.recent.length) {
     addHeader("最近使用");
     addApps(pk.recent, 0);
-    y += 4;
+    y += 2;
   }
   addHeader("全部应用");
   addApps(pk.others, pk.recent.length);
-  pk.contentH = Math.max(y + 6, pk.gridH);
+  y += 4;
+  pk.contentH = Math.max(y, pk.gridH);
   safe("pickContent", function () {
     if (pk.scroll.respondsToSelector_("setContentSize:")) pk.scroll.setContentSize_([pk.cardW, pk.contentH]);
   });
@@ -1199,7 +1249,8 @@ function applySceneOrientation(w, iface, force) {
   if (!valid) return false;
   var land = (iface === 3 || iface === 4);
   var ps = physScreen();
-  var tw = land ? ps[3] : ps[2], th = land ? ps[2] : ps[3];
+  var shortS = Math.min(ps[2], ps[3]), longS = Math.max(ps[2], ps[3]);
+  var tw = land ? longS : shortS, th = land ? shortS : longS;
   var scn = w.scene;
   var want = land ? iface : 1;
   ownSceneUpdate++;
@@ -1422,6 +1473,7 @@ function layoutWindow(w, frame, quiet, free) {
   if (w.edgeL) setFrame(w.edgeL, [0, 8, EDGE, Math.max(10, totalH - 16)]);
   if (w.edgeR) setFrame(w.edgeR, [width - EDGE, 8, EDGE, Math.max(10, totalH - 16)]);
   if (w.edgeB) setFrame(w.edgeB, [0, totalH - EDGE, width, EDGE]);
+  if (w.navCover) setFrame(w.navCover, [0, 0, width, totalH]);
   if (w.nav) setFrame(w.nav, [(width - NAV_W) / 2, NAV_TOP, NAV_W, NAV_H]);
   if (w.navPill) setFrame(w.navPill, [(NAV_W - NAV_PILL_W) / 2, (NAV_H - NAV_PILL_H) / 2, NAV_PILL_W, NAV_PILL_H]);
   if (w.btnClose && w.btnFull && w.btnMin) {
@@ -1473,9 +1525,33 @@ function navButton(text, color, bg, action) {
   addGesture("UITapGestureRecognizer", FW_PREFIX + "win.nav." + action, v);
   return v;
 }
+// 三个按钮展开时的全屏透明点击层：点在窗口外面（桌面 / 别的窗口）也能收起菜单
+function ensureNavBlank() {
+  if (navBlank) return navBlank;
+  if (!stage) return null;
+  var ls = logicalSize();
+  var v = plainView([0, 0, ls[0], ls[1]], clearColor(), 0);
+  if (!v) return null;
+  v.setUserInteractionEnabled_(true);
+  addGesture("UITapGestureRecognizer", FW_PREFIX + "win.nav.outside", v);
+  setHidden(v, true);
+  stage.addSubview_(v);
+  navBlank = v;
+  return v;
+}
 function openNav(w) {
   if (!w || w.releasing || w.mode !== "win" || w.navOpen) return;
   w.navOpen = true;
+  // 窗口内容区盖一层透明遮罩（在三个按钮下面）：点窗口里任何非按钮处都收起
+  if (w.navCover) { setHidden(w.navCover, false); w.navCover.setUserInteractionEnabled_(true); }
+  // 屏幕其余地方盖一层透明点击层（在窗口下面）：点窗口外任何地方也收起
+  var nb = ensureNavBlank();
+  if (nb) {
+    var ls = logicalSize();
+    setFrame(nb, [0, 0, ls[0], ls[1]]);
+    setHidden(nb, false);
+  }
+  if (stage && w.group) safe("navTop", function () { stage.bringSubviewToFront_(w.group); });
   setHidden(w.nav, true);
   setHidden(w.btnClose, false);
   setHidden(w.btnFull, false);
@@ -1485,6 +1561,8 @@ function openNav(w) {
 function closeNav(w) {
   if (!w || !w.navOpen) return;
   w.navOpen = false;
+  if (w.navCover) setHidden(w.navCover, true);
+  if (navBlank) setHidden(navBlank, true);
   setHidden(w.nav, false);
   setHidden(w.btnClose, true);
   setHidden(w.btnFull, true);
@@ -1751,6 +1829,14 @@ function createWindow(bundle, scene) {
   var edgeB = plainView([0, totalH - EDGE, width, EDGE], clearColor(), 0);
   if (edgeB) { edgeB.setUserInteractionEnabled_(true); edgeB.setTag_(3); addGesture("UIPanGestureRecognizer", FW_PREFIX + "win.edge", edgeB); }
 
+  // 三个按钮展开时的窗口内透明遮罩：点窗口内容任意处（不是按钮）→ 收起菜单，不再要求必须选一个
+  var navCover = plainView([0, 0, width, totalH], clearColor(), 0);
+  if (navCover) {
+    navCover.setUserInteractionEnabled_(true);
+    setHidden(navCover, true);
+    addGesture("UITapGestureRecognizer", FW_PREFIX + "win.blank", navCover);
+  }
+
   // 顶部正中三个小点（指示条）：点按展开三个按钮，按住拖动移动小窗
   var nav = null, navPill = null, dots = [];
   safe("navBuild", function () {
@@ -1792,6 +1878,7 @@ function createWindow(bundle, scene) {
   if (edgeL) group.addSubview_(edgeL);
   if (edgeR) group.addSubview_(edgeR);
   if (edgeB) group.addSubview_(edgeB);
+  if (navCover) group.addSubview_(navCover);
   if (nav) group.addSubview_(nav);
   if (btnClose) group.addSubview_(btnClose);
   if (btnFull) group.addSubview_(btnFull);
@@ -1802,7 +1889,7 @@ function createWindow(bundle, scene) {
     group: group, clip: clip, rim: rim, box: box,
     edgeL: edgeL, edgeR: edgeR, edgeB: edgeB,
     nav: nav, navPill: navPill, dots: dots,
-    btnClose: btnClose, btnFull: btnFull, btnMin: btnMin,
+    btnClose: btnClose, btnFull: btnFull, btnMin: btnMin, navCover: navCover,
     frame: [startX, startY, width, 0],
     sceneSize: sz0, crop: crop0, aspect: m0.dispH / m0.dispW,
     dispW: m0.dispW, dispH: m0.dispH, rot: m0.rot, orient: m0.orient, counter: m0.counter,
@@ -2235,6 +2322,7 @@ function disableAll() {
   if (delZone) { removeView(delZone); delZone = null; }
   delHot = false;
   if (toastView) { removeView(toastView); toastView = null; }
+  if (navBlank) setHidden(navBlank, true);
   if (handleView) { removeView(handleView); handleView = null; }
   // 关键：jinsb 关闭开关时不会再执行脚本里的 hook（hitTest 不再穿透），宿主窗口若还留着就会吞掉
   // 全屏的触摸，桌面/App 都滑不动。所以关掉插件时把宿主窗口一起隐藏，重新开启时再显示。
@@ -2278,6 +2366,7 @@ every(0.5, function () {
   var ps = physScreen();
   if (!lastPhys || ps[2] !== lastPhys[2] || ps[3] !== lastPhys[3]) {
     lastPhys = ps;
+    checkOrientation();   // 窗口坐标系尺寸变了：可能 rot / 逻辑尺寸也要跟着变
     safe("hostResize", function () { holder.setFrame_([0, 0, ps[2], ps[3]]); });
     applyStageGeometry();
     layoutHandle();
