@@ -67,7 +67,7 @@
 - **方向只跟真实系统旋转**：`readOrientation()` 删除 UIDevice 物理方向；`coordLand`（宿主窗口坐标系 844×390）时取系统界面方向 3/4 → 前台场景方向 3/4 → 沿用当前横屏侧；坐标系竖屏时，系统界面或前台场景任一明确为 3/4 才旋转 stage，否则保持竖屏。`infoFor()` / `checkOrientation()` 同步调整；日志改为 `orientation sources: coord WxH, ui X, front Y`。
 - **小白条**：`HANDLE_W/H=10/58`、`HANDLE_HIT_W/H=26/86`、`HANDLE_PULL=12`；`ensureHandle()` 改成外层透明触摸区 `handleView` + 内层可见胶囊 `handlePill`（不拦截触摸）；`layoutHandle()` 按胶囊居中排触摸区。
 - **更好点**：`EDGE` 24→14、`RIM_W` 3.5→4、`RIM_W_ACTIVE` 8→9、`NAV_W/H=72/32`、`NAV_TOP=2`；`stageTap` 手势设 `cancelsTouchesInView=false`、`delaysTouchesBegan/Ended=false`；`win.nav.drag` 长按 0.3s、40pt。
-- **固定源链接不变**：`https://cdn.jsdelivr.net/gh/yifan147/ZZ/jinsb/repo.json`。
+- **固定源链接不变**：`https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin/jinsb/repo.json`。
 
 **3.1.0 修复（横屏黑色大块 + 切 App 小窗黑一下 + 缩放更好按 + 固定源链接）：**
 - **旋转黑块根因**：SpringBoard 旋转时窗口场景整体旋转，`every(0.25)` 的方向巡检在动画中途就改 `host.frame/transform`、旋 `stage`、重排窗口，和系统旋转动画打架；同时宿主窗口未显式 `opaque = NO`，系统旋转快照把它当成不透明窗口画成整块黑色。**改法**：`checkOrientation()` 发现窗口场景尺寸变化（`390x844 ↔ 844x390`）或系统界面方向变化 → **隐藏宿主窗口 + `rotHoldUntil = now + 900ms` 暂停重排**；`normalizeHost()` / `maintainWindow()` / 窗口布局 / 键盘重贴 / `every(0.5)` 巡检在过渡期内全部跳过（`every(0.5)` 也不会把临时隐藏的窗口提前显示）；过渡结束一次性 `normalizeHost → applySceneOrientation → refreshSceneMetrics → layoutWindow → 显示宿主窗口`。锁竖屏 App 的纯物理横屏没有系统旋转动画，只需 300ms 方向稳定判定后直接旋转 stage。
@@ -75,7 +75,7 @@
 - **deactivation 兜底收紧**：`UIMutableApplicationSceneSettings setDeactivationReasons:` 只在标识明确包含托管 App bundle 时挡回 0，取不到标识时原样放行（之前全局挡 0 会连带弄黑前台 App / 系统界面）。
 - **切 App / 滑任务卡片防黑**：新增 `sceneHealthy()` / `refreshSnap()` / `showShield()` / `hideShield()` / `requestShield()`；小窗 `clip` 里加 `shield` 遮挡层（在 App 画面之上，默认隐藏），每 0.8s 正常时截一张小窗快照；`FBScene updateSettings:` 拦截后台、`ActivationState setForeground:NO` 拦截、`keepSceneActive`、前台 App 切换时通过 `after(0)` 把快照盖出来，0.85s 后或场景恢复后撤掉。`maintainWindow()` 去掉每秒无脑 `pushForeground`，只在场景不健康或前台 App 变化时推。
 - **缩放热区**：`EDGE` 16→24、`RIM_W` 2.5→3.5、`RIM_W_ACTIVE` 6.5→8；白边视觉更明显，四周 24pt 内按住即拖。
-- **固定源地址**：改用不带版本号的 `https://cdn.jsdelivr.net/gh/yifan147/ZZ/jinsb/repo.json`（jsDelivr 自动取仓库最新版本标签，发版时打新的版本标签如 `3.1.1` 即可；每次推送后清一次 jsDelivr 缓存），jinsb 里这一个源一直不用换；`repo.json` 的 `packages` 数组以后可以继续加别的插件。
+- **固定源地址**：`https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin/jinsb/repo.json`（指向仓库 `floatwin` 分支，发版时更新该分支并清一次缓存），jinsb 里这一个源一直不用换；`repo.json` 的 `packages` 数组以后可以继续加别的插件。
 
 **3.0.9 修复（界面拉变形 + 输入法显示在小窗里）：**
 - **界面变形根因**：3.0.7 起 `layoutWindow()` 把内容视图 `box` 的 transform 写成 `[scaleX, 0, 0, scaleY]`（`scaleX = 宽 / dispW`、`scaleY = 高 / dispH`），两个方向分别拉伸铺满窗口；窗口宽高比一和 App 不同（横屏里放竖屏 App、或拖过白边把窗口拖成非等比），字和图标就被横向摊开。**改法**：统一 `scale = 宽 / dispW`（counter 旋转画面 `[0, ±scale, ∓scale, 0]`），内容等比缩放到窗口宽、垂直居中，窗口比内容高时上下留空、比内容矮时上下居中裁掉；默认等比窗口（宽高比 = 内容宽高比）与之前完全一样。
@@ -185,20 +185,21 @@ FloatWin-inline-repo.json            单文件内联源（内嵌压缩脚本）
 
 仓库里：`jinsb/repo.json`（压缩过的单文件内联源，3.2.0）、`jinsb/source.json`、`jinsb/tweaks/FloatWin/`（可读源码 + package.json）、`jinsb/README.md`。
 
-**固定源地址（3.1.0 起只用这一个，以后不换）：**
+**固定源地址（只用这一个，以后不换）：**
 
 ```
-https://cdn.jsdelivr.net/gh/yifan147/ZZ/jinsb/repo.json
+https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin/jinsb/repo.json
 ```
 
-> 以后每次更新都推到 `main` 的 `jinsb/repo.json`、并打新的版本标签（如 `3.2.0`，jsDelivr 的无版本地址会自动指向最新版本标签），同时调用 `purge.jsdelivr.net` 清缓存（发布时已校验在线内容）；jinsb 里**保留这一个源就行**，更新时点刷新；以后加别的插件也是往这个源的 `packages` 里加，不用新增源。
-> raw 备用（直连 main、不走 jsDelivr 缓存，网络能访问 GitHub raw 时可用）：`https://raw.githubusercontent.com/yifan147/ZZ/main/jinsb/repo.json`
+> 地址固定指向仓库的 `floatwin` 分支（该分支始终跟最新版本同步，由 `main` 快进更新）：以后每次更新只要把新内容推到 `floatwin` 分支并清一次该地址的 jsDelivr 缓存，**这个源地址永远不用换**（发布时已校验在线内容与压缩脚本逐字节一致）；jinsb 里**只保留这一个源就行**，更新时点刷新；以后加别的插件也是往这个源的 `packages` 里加，不用新增源。
+> （3.2.0 发布时发现 jsDelivr 对不带分支的无版本地址 `.../ZZ/jinsb/repo.json` 缓存了一个旧清单清不掉，所以把固定入口定到 `@floatwin` 分支，内容相同、以后不再改。）
+> raw 备用（直连 main、不走 jsDelivr 缓存，网络能访问 GitHub raw 时可用）：`https://raw.githubusercontent.com/yifan147/ZZ/floatwin/jinsb/repo.json`
 > 以前的 `@floatwin-*` 带 tag 地址（2.0.0 ~ 3.0.9b）都是旧内容，统一删掉换成上面这一个。
 
 ## 升级步骤（3.1.0 → 3.2.0，或旧版直接升级）
 
 1. 先备份（至少 iCloud / 电脑备份一次；本插件不写系统分区，但旧小窗可能还在屏幕上）。
-2. 在 jinsb 里删掉所有旧源（带 `@floatwin-2.0.0` ~ `@floatwin-3.0.9b` 的地址），`+` 添加固定源 `https://cdn.jsdelivr.net/gh/yifan147/ZZ/jinsb/repo.json` → 刷新，看到 **FloatWin 悬浮小窗 3.2.0**。这个地址以后一直不用换。
+2. 在 jinsb 里删掉所有旧源（带 `@floatwin-2.0.0` ~ `@floatwin-3.0.9b` 的地址，以及 3.1.0 的旧固定地址 `https://cdn.jsdelivr.net/gh/yifan147/ZZ/jinsb/repo.json`），`+` 添加固定源 `https://cdn.jsdelivr.net/gh/yifan147/ZZ@floatwin/jinsb/repo.json` → 刷新，看到 **FloatWin 悬浮小窗 3.2.0**。这个地址以后一直不用换。
 3. 安装 / 更新；确认设置里「启用 FloatWin 悬浮小窗」「横屏时跟随手机自动旋转」是开的。
 4. 回「日志」页点「注入」。如果旧版小窗/小白条还在屏幕上（旧脚本实例没退），先重启手机再注入一次最稳；旧版残留的 hook 只有重启/注销后才彻底清掉，建议这次直接重启一次再注入。
 5. 注入后日志应出现 `[FloatWin] 3.2.0 loaded on iPhone14,7 27.0`、`[FloatWin] stage ready`、`[FloatWin] host ready 390x844 (portrait 390x844)`、`[FloatWin] handle ready`、`[FloatWin] orientation sources: coord 390x844, ui 1, front 1`；打开小窗时应出现 `[FloatWin] native scene view attached for ... (SBAppSceneViewController)` 与 `[FloatWin] scene handle foreground registered for ...`（不出现 `no scene handle` / `presenter attached` 才是原生场景视图模式）。
