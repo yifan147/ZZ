@@ -1,4 +1,4 @@
-// FloatWin 3.0.7 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
+// FloatWin 3.0.8 — jinsb 悬浮小窗插件（按 vivo OriginOS 小窗机制重写 / iPhone 14 · iOS 27.0）
 //
 // 原理：在 SpringBoard 里建一个触控穿透的宿主窗口（SBFTouchPassThroughWindow，windowLevel 2001），
 // 窗口里放一个 stage（方向层），所有悬浮界面（小白条、小窗、迷你小窗、选择面板、删除区、提示）都在 stage 的
@@ -37,7 +37,9 @@
 //     · 拖到屏幕底部删除区（出现红色「松手关闭小窗」）松手 → 关闭
 //     · 按住并拖动窗口任意一条白边（左 / 右 / 上 / 下，不用长按）→ 白边立刻变粗作为反馈，松手恢复原粗细；
 //       3.0.7 起宽高不再互相关联：拖左 / 右边只改宽度（左右两边同时对称变化，上下不动），
-//       拖上 / 下边只改高度（上下两边同时对称变化，左右不动）
+//       拖上 / 下边只改高度（上下两边同时对称变化，左右不动）；
+//       3.0.8：极限判定以按住瞬间的尺寸为基准（横屏里放竖屏 App 的默认窗口 173pt 宽比横屏最小宽 287pt 小、
+//       高度又正好顶到最大 355pt，原来一按一拖就会被当成越过极限，松手自动收成迷你小窗）
 //     · 缩小到最小极限后继续往里拉 → 松手成迷你小窗
 //     · 放大到最大极限后继续往外拉 → 松手全屏；在最大极限继续往外拉并停顿一下 → 直接全屏
 //     · 关闭 / 放大(全屏) / 缩小(迷你) 三个按钮
@@ -49,7 +51,7 @@
 //
 // 脚本运行在 SpringBoard，重启 / respring 后失效，需要重新打开 jinsb 注入。
 
-var FW_VERSION = "3.0.7";
+var FW_VERSION = "3.0.8";
 var FW_ID = "com.jinsb.floatwin";
 var FW_PREFIX = "fw.";
 var GT_CLASS = "SBCaptureHardwareButton";
@@ -1500,34 +1502,48 @@ function contentHeightFor(w, width) {
 function saveRel(w) {
   if (!w || !w.frame) return;
   var ls = logicalSize();
+  var prev = w.rel;
+  var wr = clamp(w.frame[2] / Math.max(1, ls[0]), 0, 1);
+  // hr = 当前高度 / 按内容宽高比得到的自然高度（默认 1；3.0.7 上下拖高后 ≠ 1，转屏 / 恢复时保持同样的拉伸比例）
+  var hr = clamp(w.frame[3] / Math.max(1, contentHeightFor(w, w.frame[2])), 0.05, 8);
+  // 3.0.8：自动收窄形态（横屏里放竖屏 App，宽度被屏幕可用高度压小）不是用户选的大小，
+  // 不要把收窄后的宽度 / 高度比例写回 rel——否则转回竖屏后窗口会一直缩着一大截（看起来就是「自动收起来了」）。
+  if (w.fitNarrow) {
+    wr = (prev && prev.wr > 0) ? clamp(prev.wr, 0, 1) : DEFAULT_W_RATIO;
+    hr = (prev && prev.hr > 0) ? prev.hr : 1;
+  }
   w.rel = {
     cx: clamp((w.frame[0] + w.frame[2] / 2) / Math.max(1, ls[0]), 0, 1),
     cy: clamp((w.frame[1] + w.frame[3] / 2) / Math.max(1, ls[1]), 0, 1),
-    wr: clamp(w.frame[2] / Math.max(1, ls[0]), 0, 1),
-    // hr = 当前高度 / 按内容宽高比得到的自然高度（默认 1；3.0.7 上下拖高后 ≠ 1，转屏 / 恢复时保持同样的拉伸比例）
-    hr: clamp(w.frame[3] / Math.max(1, contentHeightFor(w, w.frame[2])), 0.05, 8)
+    wr: wr,
+    hr: hr
   };
 }
 function frameFromRel(w) {
   var ls = logicalSize(), lim = widthLimits(), hlim = heightLimits(w);
   var rel = w.rel || { cx: 0.5, cy: 0.4, wr: DEFAULT_W_RATIO };
-  var width = clamp(rel.wr * ls[0], lim.min, lim.max);
+  var wantW = clamp(rel.wr * ls[0], lim.min, lim.max);
+  var width = wantW;
   var natural = contentHeightFor(w, width);
   var stretch = (rel.hr > 0) ? rel.hr : 1;
-  var custom = Math.abs(stretch - 1) > 0.001; // 用户手动拖过高 / 缩过矮
+  var custom = Math.abs(stretch - 1) > 0.02; // 用户手动拖过高 / 缩过矮（容差 2%，避免自动收窄的舍入误差被当成手动拉伸）
   var h = natural * stretch;
+  var narrowed = false;
   if (h > hlim.max) {
     if (!custom) {
       // 默认等比窗口：保持内容宽高比，按可用高度收窄宽度（横屏里放竖屏 App 时缩小到屏幕内）
       var fitW = hlim.max * Math.max(1, w.dispW) / Math.max(1, w.dispH);
-      width = clamp(fitW, Math.min(lim.min, 90), lim.max);
+      var fw = clamp(fitW, Math.min(lim.min, 90), lim.max);
+      narrowed = fw < wantW - 0.5;
+      width = fw;
       natural = contentHeightFor(w, width);
-      h = contentHeightFor(w, width);
+      h = natural;
     } else {
       h = hlim.max;
     }
   }
   h = clamp(h, Math.min(60, hlim.max), hlim.max);
+  w.fitNarrow = narrowed;
   return [rel.cx * ls[0] - width / 2, rel.cy * ls[1] - h / 2, width, h];
 }
 // free=true：拖动过程中不夹 x/y（让窗口跟着手指走，便于判断边缘挂起 / 底部删除区）
@@ -1550,6 +1566,9 @@ function layoutWindow(w, frame, quiet, free) {
       var fitW = hlim.max * Math.max(1, w.dispW) / Math.max(1, w.dispH);
       width = clamp(fitW, Math.min(lim.min, 90), lim.max);
       contentH = contentHeightFor(w, width);
+      w.fitNarrow = true; // 自动收窄形态：saveRel 不把它当成用户选的大小写回 rel（3.0.8）
+    } else {
+      w.fitNarrow = false;
     }
   }
   var totalH = contentH;
@@ -2188,8 +2207,10 @@ function resizeStart(w, kind, pt) {
   if (w.navOpen) closeNav(w);
   lastDragAt = Date.now();
   var horiz = (kind === "left" || kind === "right");
+  w.fitNarrow = false; // 用户开始手动调大小：不再算「自动收窄形态」
   w.resize = {
     kind: kind, horiz: horiz, pt: pt, frame: w.frame.slice(),
+    base: horiz ? w.frame[2] : w.frame[3],
     raw: horiz ? w.frame[2] : w.frame[3], over: "", moved: false,
     holdSeq: 0, holdPending: false, relBefore: w.rel, seq: (w.resizeSeq = (w.resizeSeq || 0) + 1)
   };
@@ -2199,38 +2220,46 @@ function resizeStart(w, kind, pt) {
 // 3.0.7 宽高解耦：
 //   · 拖左 / 右边：只改宽度 → 左右两边同时对称变化（中心 x 不动），高度、上下边完全不动
 //   · 拖上 / 下边：只改高度 → 上下两边同时对称变化（中心 y 不动），宽度、左右边完全不动
+// 3.0.8：极限范围必须包含「按住瞬间的尺寸」——横屏里放竖屏 App 的默认窗口宽 173.7pt < 横屏最小宽 287pt、
+//   高 355pt 正好 = 横屏最大高，原来一到极限外一拉就判 over=mini / full，松手直接变迷你小窗（看起来就是「自动收起来」）。
+//   现在 lo/hi 取「常规极限 ∪ 起点」：起点本身永远不越界，只有相对起点再拉开 16pt 才算越过极限。
 function resizeMove(w, p, st) {
   var r = w.resize;
   if (!r) return;
   var fr = r.frame;
   var dx = p[0] - r.pt[0], dy = p[1] - r.pt[1];
   if (Math.abs(dx) + Math.abs(dy) > 0.5) r.moved = true;
-  var raw, minL, maxL, over = "";
+  var raw, minL, maxL, base, over = "";
   if (r.horiz) {
     var limW = widthLimits();
+    base = fr[2];
     minL = limW.min; maxL = limW.max;
     raw = r.kind === "right" ? fr[2] + 2 * dx : fr[2] - 2 * dx;   // 往右/往左拉 → 左右两边各扩 dx
-    var nw = clamp(raw, minL, maxL);
-    var cx = fr[0] + fr[2] / 2;
-    layoutWindow(w, [cx - nw / 2, fr[1], nw, fr[3]], true);
   } else {
     var limH = heightLimits(w);
+    base = fr[3];
     minL = limH.min; maxL = limH.max;
     raw = r.kind === "bottom" ? fr[3] + 2 * dy : fr[3] - 2 * dy; // 往下/往上拉 → 上下两边各扩 dy
-    var nh = clamp(raw, minL, maxL);
-    var cy = fr[1] + fr[3] / 2;
-    layoutWindow(w, [fr[0], cy - nh / 2, fr[2], nh], true);
   }
-  r.raw = raw;
-  if (raw <= minL - OVER_PULL) over = "mini";
-  else if (raw >= maxL + OVER_PULL) over = "full";
+  var lo = Math.min(minL, base), hi = Math.max(maxL, base);
+  var n = clamp(raw, lo, hi);
+  if (r.horiz) {
+    var cx = fr[0] + fr[2] / 2;
+    layoutWindow(w, [cx - n / 2, fr[1], n, fr[3]], true);   // 中心 x 不动：左右两边各变 n/2
+  } else {
+    var cy = fr[1] + fr[3] / 2;
+    layoutWindow(w, [fr[0], cy - n / 2, fr[2], n], true);   // 中心 y 不动：上下两边各变 n/2
+  }
+  r.raw = raw; r.lo = lo; r.hi = hi;
+  if (raw <= lo - OVER_PULL) over = "mini";
+  else if (raw >= hi + OVER_PULL) over = "full";
   r.over = over;
   // 放大到最大极限后继续外拉并停顿 → 全屏
-  if (raw >= maxL + HOLD_PULL) {
+  if (raw >= hi + HOLD_PULL) {
     if (!r.holdPending) {
       r.holdPending = true;
       r.holdSeq++;
-      var hs = r.holdSeq, rs = r.seq, token = w.resizeSeq, limTop = maxL;
+      var hs = r.holdSeq, rs = r.seq, token = w.resizeSeq, limTop = hi;
       after(HOLD_FULL_MS / 1000, function () {
         if (!w || w.releasing || w.resize !== r || w.resizeSeq !== token) return;
         if (r.seq !== rs || r.holdSeq !== hs || !r.holdPending) return;
@@ -2444,6 +2473,17 @@ function pushForeground(w, force) {
   });
 }
 
+// 3.0.8：内容横竖形态变了（dispW/dispH 变，例如横屏里刚打开的支持横屏 App 接受了方向请求）时，
+// 如果窗口是用户刚调好的（不是自动收窄形态），按当前实际像素重算 rel，别让旧 hr 按新宽高比把高度缩掉
+// （横屏调完大小后 App 转方向，窗口忽然变矮一条 —— 也会被看成「自动收起来」）。
+function resyncRelToFrame(w) {
+  if (!w || !w.frame || !w.rel || w.fitNarrow || !(w.frame[2] > 0) || !(w.frame[3] > 0)) return;
+  var ls = logicalSize();
+  w.rel.cx = clamp((w.frame[0] + w.frame[2] / 2) / Math.max(1, ls[0]), 0, 1);
+  w.rel.cy = clamp((w.frame[1] + w.frame[3] / 2) / Math.max(1, ls[1]), 0, 1);
+  w.rel.wr = clamp(w.frame[2] / Math.max(1, ls[0]), 0, 1);
+  w.rel.hr = clamp(w.frame[3] / Math.max(1, contentHeightFor(w, w.frame[2])), 0.05, 8);
+}
 // ---------- 维护循环 ----------
 function maintainWindow() {
   var w = win;
@@ -2453,7 +2493,7 @@ function maintainWindow() {
     var replacement = sceneOf(w.bundle);
     if (replacement && !w.drag && !w.resize && attachScene(w, replacement)) {
       refreshSceneMetrics(w);
-      if (w.mode === "win") { layoutWindow(w, frameFromRel(w)); saveRel(w); }
+      if (w.mode === "win") { resyncRelToFrame(w); layoutWindow(w, frameFromRel(w)); saveRel(w); }
       log("[FloatWin] scene reattached " + w.bundle);
     }
     return;
@@ -2468,6 +2508,7 @@ function maintainWindow() {
   if (refreshSceneMetrics(w)) {
     if (w.pview) setFrame(w.pview, [0, 0, w.sceneSize[0], w.sceneSize[1]]);
     if (w.mode === "win" && !w.drag && !w.resize) {
+      resyncRelToFrame(w);
       layoutWindow(w, frameFromRel(w), true);
       saveRel(w);
     }
@@ -2479,6 +2520,7 @@ function maintainWindow() {
     if (refreshSceneMetrics(w)) {
       if (w.pview) setFrame(w.pview, [0, 0, w.sceneSize[0], w.sceneSize[1]]);
       if (w.mode === "win" && !w.drag && !w.resize) {
+        resyncRelToFrame(w);
         layoutWindow(w, frameFromRel(w), true);
         saveRel(w);
       }
